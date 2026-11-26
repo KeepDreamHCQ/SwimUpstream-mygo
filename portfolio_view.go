@@ -496,6 +496,15 @@ func drawIntraday(c *ui.Context, quote market.Quote, hint, code string) {
 	})
 }
 
+var moreActionsIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><circle cx="3" cy="8" r="1.4"/><circle cx="8" cy="8" r="1.4"/><circle cx="13" cy="8" r="1.4"/></svg>`))
+
+func (p *portfolioPage) tradeActionLabel(trade portfolio.Trade) string {
+	return fmt.Sprintf("更多操作 · %s %s %s",
+		p.instrumentName(trade.Instrument, trade.Name),
+		sideLabel(trade.Side),
+		trade.At.In(market.Beijing).Format(time.DateTime))
+}
+
 func (a *app) tradeHistory(c *ui.Context) {
 	p := &a.portfolio
 	trades := p.ledger.Trades()
@@ -503,17 +512,6 @@ func (a *app) tradeHistory(c *ui.Context) {
 	a.portfolioToolbar(c, "成交记录", func() {
 		if secondaryAction(c, "返回持仓").Clicked() {
 			p.showHistory = false
-		}
-		if len(trades) == 0 {
-			return
-		}
-		selected := p.selected >= 0 && p.selected < len(trades)
-		if secondaryAction(c, "修改").Disabled(!selected).Clicked() && selected {
-			p.editTrade(trades[p.selected])
-		}
-		if secondaryAction(c, "删除").Disabled(!selected).Clicked() && selected {
-			p.deleteTrade = trades[p.selected]
-			p.confirmDelete = true
 		}
 	})
 	if p.historyError != "" {
@@ -529,12 +527,33 @@ func (a *app) tradeHistory(c *ui.Context) {
 		trade := trades[i]
 		return p.instrumentName(trade.Instrument, trade.Name) + " " + sideLabel(trade.Side)
 	}
+	p.history.HeaderCell = func(cell ui.Element, col int) {
+		if col == 6 {
+			cell.Label("操作")
+		}
+	}
 	if dataTable(c, portfolioTheme, "成交记录", &p.history, []ui.TableColumn{
 		{Title: "成交时间", Width: 164}, {Title: "证券", MinWidth: 140},
 		{Title: "方向", Width: 58}, {Title: "成交数量", Width: 90, Align: ui.End},
 		{Title: "成交价", Width: 93, Align: ui.End}, {Title: "手续费", Width: 86, Align: ui.End},
+		{ID: "actions", Width: 48, Align: ui.End, Fixed: true},
 	}, len(trades), func(row, col int) {
 		trade := trades[row]
+		if col == 6 {
+			more := ui.Button(c, "").Size(28, 28).Padding(0).Radius(14).
+				Label(p.tradeActionLabel(trade)).Tooltip("更多操作")
+			more.Children(func() { ui.Icon(c, moreActionsIcon).Size(16, 16) })
+			more.PopoverMenuButton(func(m *ui.Menu) {
+				if m.Item("修改").Chosen() {
+					p.editTrade(trade)
+				}
+				if m.Item("删除").Chosen() {
+					p.deleteTrade = trade
+					p.confirmDelete = true
+				}
+			}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd})
+			return
+		}
 		values := [6]string{
 			trade.At.In(market.Beijing).Format(time.DateTime),
 			p.instrumentName(trade.Instrument, trade.Name) + " · " + trade.Instrument.Code,

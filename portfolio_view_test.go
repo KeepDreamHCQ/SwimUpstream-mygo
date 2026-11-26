@@ -252,7 +252,11 @@ func TestPortfolioWindowWorkflow(t *testing.T) {
 
 	view.SetSize(windowWidth, windowHeight)
 	click("成交记录")
-	click("平安银行 · 000001")
+	if view.HasText("修改") || view.HasText("删除") {
+		t.Fatalf("toolbar should not expose top-level edit/delete actions: %q", view.Texts())
+	}
+	firstAction := a.portfolio.tradeActionLabel(ledger.Trades()[0])
+	click(firstAction)
 	click("修改")
 	view.SetSize(minWindowWidth, minWindowHeight)
 	if at, ok := view.AccessByRole(ui.RoleTextField, "成交时间（北京时间）"); !ok || at.Value != firstTradeTime.In(market.Beijing).Format(time.DateTime) {
@@ -271,13 +275,33 @@ func TestPortfolioWindowWorkflow(t *testing.T) {
 	if trades[0].Fee != 25_000 || trades[1].Fee != 700 || trades[2].Fee != 200 {
 		t.Fatalf("wrong fees after changing the rate and editing the original trade: %+v", trades)
 	}
+	historyTable, ok := view.AccessByRole(ui.RoleTable, "成交记录")
+	if !ok {
+		t.Fatal("missing trade history table")
+	}
+	view.Scroll(historyTable.Bounds.X+historyTable.Bounds.W/2, historyTable.Bounds.Y+historyTable.Bounds.H/2, 240, 0)
+	if actionBtn, ok := view.AccessByRole(ui.RoleMenuButton, a.portfolio.tradeActionLabel(trades[2])); !ok || actionBtn.Offscreen ||
+		actionBtn.Bounds.X+actionBtn.Bounds.W > minWindowWidth || actionBtn.Bounds.Y+actionBtn.Bounds.H > minWindowHeight {
+		t.Fatalf("row action button is unreachable at minimum window size: %+v", actionBtn)
+	}
+	click(a.portfolio.tradeActionLabel(trades[2]))
+	requireText("修改")
+	requireText("删除")
+	view.Key(0, ui.KeyEscape)
 	view.SetSize(windowWidth, windowHeight)
-	click("平安银行 · 000001")
+	click(a.portfolio.tradeActionLabel(trades[0]))
 	click("删除")
 	click("取消")
 	if len(ledger.Trades()) != 3 {
 		t.Fatal("cancel deleted a trade")
 	}
+	click(a.portfolio.tradeActionLabel(trades[0]))
+	click("删除")
+	view.Key(0, ui.KeyEscape)
+	if len(ledger.Trades()) != 3 {
+		t.Fatal("escape deleted a trade")
+	}
+	click(a.portfolio.tradeActionLabel(trades[0]))
 	click("删除")
 	click("确认删除")
 	trades = ledger.Trades()
@@ -291,7 +315,8 @@ func TestPortfolioWindowWorkflow(t *testing.T) {
 }
 
 func TestPortfolioTotalProfitColumn(t *testing.T) {
-	ledger, err := portfolio.Open(filepath.Join(t.TempDir(), "trades.json"))
+	dir := t.TempDir()
+	ledger, err := portfolio.Open(filepath.Join(dir, "trades.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,13 +336,18 @@ func TestPortfolioTotalProfitColumn(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a := &app{ctx: t.Context(), tab: portfolioTab, portfolio: portfolioPage{
-		ledger: ledger,
-		quotes: map[market.Instrument]market.Quote{
-			stock: {Last: market.MinuteQuote{At: now, Price: 220_000}},
-			etf:   {Last: market.MinuteQuote{At: now, Price: 95_000}},
+	a := &app{
+		ctx:      t.Context(),
+		tab:      portfolioTab,
+		settings: appSettings{path: filepath.Join(dir, "settings.json")},
+		portfolio: portfolioPage{
+			ledger: ledger,
+			quotes: map[market.Instrument]market.Quote{
+				stock: {Last: market.MinuteQuote{At: now, Price: 220_000}},
+				etf:   {Last: market.MinuteQuote{At: now, Price: 95_000}},
+			},
 		},
-	}}
+	}
 	view := ui.NewTester(a.view, windowWidth, windowHeight)
 	for _, order := range [][2]string{{"证券ETF", "平安银行"}, {"平安银行", "证券ETF"}} {
 		if err := view.Click("总收益"); err != nil {
@@ -348,6 +378,52 @@ func TestPortfolioTotalProfitColumn(t *testing.T) {
 	lastHeader, ok := view.AccessByRole(ui.RoleColumnHeader, "仓位比")
 	if !ok || lastHeader.Bounds.X+lastHeader.Bounds.W > minWindowWidth {
 		t.Fatalf("the final column is unreachable at minimum width: %+v", lastHeader.Bounds)
+	}
+
+	view.SetSize(windowWidth, windowHeight)
+	click := func(label string) {
+		t.Helper()
+		if err := view.Click(label); err != nil {
+			t.Fatalf("click %q: %v\n%q", label, err, view.Texts())
+		}
+	}
+	fill := func(label, text string) {
+		t.Helper()
+		field, ok := view.AccessByRole(ui.RoleTextField, label)
+		if !ok {
+			t.Fatalf("missing field %q", label)
+		}
+		view.ClickAt(field.Bounds.X+field.Bounds.W/2, field.Bounds.Y+field.Bounds.H/2)
+		view.Key(ui.Cmd, ui.KeyA)
+		view.Type(text)
+	}
+	click("成交记录")
+	click("新增成交")
+	click(tradeQuickPickLabel)
+	click("平安银行 · 000001")
+	click(sellLabel)
+	fill("数量（股 / 份）", "2")
+	fill("成交价（元）", "25")
+	click("保存成交")
+	click("返回持仓")
+	if !view.HasText("+74.00") || view.HasText("+68.00") {
+		t.Fatalf("total profit did not recalculate after adding trade: %q", view.Texts())
+	}
+
+	var priorSell portfolio.Trade
+	for _, trade := range ledger.Trades() {
+		if trade.Instrument == stock && trade.Side == portfolio.Sell && trade.Quantity == 5 {
+			priorSell = trade
+			break
+		}
+	}
+	click("成交记录")
+	click(a.portfolio.tradeActionLabel(priorSell))
+	click("删除")
+	click("确认删除")
+	click("返回持仓")
+	if !view.HasText("+125.00") || view.HasText("+74.00") {
+		t.Fatalf("total profit did not recalculate after deleting trade: %q", view.Texts())
 	}
 }
 
