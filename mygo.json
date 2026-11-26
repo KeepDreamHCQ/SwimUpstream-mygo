@@ -1,0 +1,12 @@
+{
+  "name": "aData",
+  "identifier": "com.example.adata",
+  "version": "0.1.0",
+  "icon": "resources/adata-icon.png",
+  "out": "build",
+  "macos": {
+    "infoPlist": {
+      "NSUserNotificationAlertStyle": "alert"
+    }
+  }
+}

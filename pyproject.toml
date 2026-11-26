@@ -1,0 +1,10 @@
+[project]
+name = "adata-macos"
+version = "0.1.0"
+requires-python = "==3.12.*"
+dependencies = ["adata==2.9.5", "finshare==2.1.0", "mini-racer==0.14.1"]
+
+[tool.uv]
+environments = ["sys_platform == 'darwin'"]
+# mini-racer provides the same py_mini_racer import with a macOS arm64 wheel.
+exclude-dependencies = ["py-mini-racer"]

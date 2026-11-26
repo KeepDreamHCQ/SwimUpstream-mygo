@@ -1,0 +1,653 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"adata/internal/market"
+	"adata/internal/portfolio"
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+)
+
+func newMenuBarFixture(t *testing.T) *app {
+	t.Helper()
+	dir := t.TempDir()
+	ledger, err := portfolio.Open(filepath.Join(dir, "trades.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+	watch, err := market.OpenWatch(filepath.Join(dir, "watch.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = watch.Close() })
+	a := &app{
+		ctx: t.Context(), settings: appSettings{path: filepath.Join(dir, "settings.json")},
+		portfolio: portfolioPage{ledger: ledger}, market: marketPage{watch: watch},
+	}
+	if err := a.loadMenuBarPreferences(); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func TestMenuBarDisclosurePersists(t *testing.T) {
+	a := newMenuBarFixture(t)
+	options := ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}}
+	view := ui.NewTesterWith(a.menuBarView, menuBarWidth, menuBarMaxHeight, options)
+	requireSection := func(name string, expanded bool) {
+		t.Helper()
+		section, ok := view.AccessByRole(ui.RoleDisclosure, name)
+		if !ok || section.Expanded != expanded || section.Offscreen {
+			t.Fatalf("disclosure %q, want expanded %v: %+v", name, expanded, section)
+		}
+	}
+	requireHidden := func(name string) {
+		t.Helper()
+		if _, ok := view.AccessByRole(ui.RoleDisclosure, name); ok || view.HasText("暂无"+name) {
+			t.Fatalf("empty section %q is still visible: %q", name, view.Texts())
+		}
+	}
+	requireHidden("持仓")
+	requireHidden("自选")
+
+	stock := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+	trade := portfolio.Trade{
+		Instrument: stock.Instrument(), Name: stock.Name, Side: portfolio.Buy,
+		At: time.Now().AddDate(0, 0, -1), Quantity: 100, Price: 100_000,
+	}
+	if err := a.portfolio.ledger.Upsert(trade); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshPortfolio()
+	view.Frame()
+	requireSection("持仓", true)
+	requireHidden("自选")
+
+	favorite := market.WatchEntry{Stock: stock, Favorite: true, Rules: [2]market.PriceAlert{{Target: 110_000}}}
+	if err := a.market.watch.Update(favorite); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	requireSection("自选", true)
+	if err := view.Click("持仓"); err != nil {
+		t.Fatal(err)
+	}
+	requireSection("持仓", false)
+	requireSection("自选", true)
+	if _, ok := view.AccessByRole(ui.RoleList, "菜单栏持仓明细"); ok {
+		t.Fatal("collapsed holdings are still visible")
+	}
+
+	view = ui.NewTesterWith(a.menuBarView, menuBarWidth, menuBarMaxHeight, options)
+	requireSection("持仓", false)
+	if err := view.Click("自选"); err != nil {
+		t.Fatal(err)
+	}
+	view.Key(0, ui.KeySpace)
+	requireSection("自选", true)
+	view.Key(0, ui.KeyEnter)
+	requireSection("自选", false)
+	if err := view.Click("持仓"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.portfolio.ledger.Delete(a.portfolio.ledger.Trades()[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshPortfolio()
+	view.Frame()
+	requireHidden("持仓")
+	requireSection("自选", false)
+
+	favorite.Favorite = false
+	if err := a.market.watch.Update(favorite); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	requireHidden("自选")
+
+	favorite.Favorite = true
+	if err := a.market.watch.Update(favorite); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	requireSection("自选", false)
+	if err := a.portfolio.ledger.Upsert(trade); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &app{
+		ctx: t.Context(), settings: appSettings{path: a.settings.path},
+		portfolio: portfolioPage{ledger: a.portfolio.ledger}, market: marketPage{watch: a.market.watch},
+	}
+	if err := restarted.loadMenuBarPreferences(); err != nil {
+		t.Fatal(err)
+	}
+	view = ui.NewTesterWith(restarted.menuBarView, menuBarWidth, menuBarMaxHeight, options)
+	requireSection("持仓", true)
+	requireSection("自选", false)
+}
+
+func TestMenuBarSummaryAndQuotes(t *testing.T) {
+	if menuBarWidth != 270 {
+		t.Fatalf("menuBarWidth = %v, want 270", menuBarWidth)
+	}
+	a := newMenuBarFixture(t)
+	now := time.Now().In(market.Beijing)
+	cny := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+	hkd := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+	for _, stock := range []market.Stock{cny, hkd} {
+		trade := portfolio.Trade{
+			Instrument: stock.Instrument(), Name: stock.Name, Side: portfolio.Buy,
+			At: now.AddDate(0, 0, -1), Quantity: 100, Price: 100_000,
+		}
+		if stock == hkd {
+			trade.Fee = 50_000
+		}
+		if err := a.portfolio.ledger.Upsert(trade); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.portfolio.quotes = map[market.Instrument]market.Quote{
+		cny.Instrument(): {PreviousClose: 110_000, Open: 115_000, Last: market.MinuteQuote{Price: 120_000, At: now}},
+		hkd.Instrument(): {PreviousClose: 195_000, Open: 187_500, Last: market.MinuteQuote{Price: 200_000, At: now}},
+	}
+	unheld := market.Stock{Code: "600000", Name: "浦发银行", Exchange: "SH"}
+	for _, stock := range []market.Stock{hkd, unheld} {
+		if err := a.market.watch.Update(market.WatchEntry{Stock: stock, Favorite: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := now.AddDate(0, 0, -1)
+	instruments := []market.Instrument{hkd.Instrument(), unheld.Instrument()}
+	a.menuBar.mergeQuotes(instruments, []quoteResult{
+		{quote: market.Quote{PreviousClose: 200_000, Open: 180_000, Last: market.MinuteQuote{Price: 190_000, At: oldTime}}},
+		{quote: market.Quote{PreviousClose: 90_000, Open: 125_000, Last: market.MinuteQuote{Price: 110_000, At: now}}},
+	})
+	a.menuBar.mergeQuotes(instruments, []quoteResult{
+		{err: errors.New("行情暂不可用")},
+		{quote: market.Quote{PreviousClose: 90_000, Last: market.MinuteQuote{Price: 100_000, At: now}}},
+	})
+	view := ui.NewTester(a.menuBarView, menuBarWidth, menuBarMaxHeight)
+	refresh, ok := view.AccessByRole(ui.RoleButton, "刷新")
+	if !ok || refresh.Offscreen || refresh.Bounds.H != menuBarButtonHeight {
+		t.Fatalf("refresh button should be visible at native compact height: %+v", refresh)
+	}
+	openMain, ok := view.AccessByRole(ui.RoleButton, "打开主窗口")
+	if !ok || openMain.Offscreen || openMain.Bounds.X+openMain.Bounds.W > menuBarWidth {
+		t.Fatalf("open main window button out of bounds: %+v", openMain)
+	}
+	assertText := func(want string) {
+		t.Helper()
+		if !view.HasText(want) {
+			t.Fatalf("missing %q in %q", want, view.Texts())
+		}
+	}
+
+	// Verify 2-tier summary hierarchy and native font sizing (not shrunk by 50%).
+	totalVal, found := view.Find("1200.00")
+	floatingVal, foundFloating := view.Find("+200.00")
+	dayVal, foundDay := view.Find("+100.00")
+	if !found || !foundFloating || !foundDay || totalVal.H < 20 || floatingVal.H < 14 ||
+		totalVal.Y+totalVal.H >= floatingVal.Y || floatingVal.Y != dayVal.Y {
+		t.Fatalf("summary card hierarchy broken: total=%+v floating=%+v day=%+v", totalVal, floatingVal, dayVal)
+	}
+
+	for _, label := range []string{
+		"总市值（元）", "浮动盈亏", "当日盈亏", "+9.09%",
+		"1 只 · 元", "农业银行", "601288", "12", "+20.00%", "成本 10", "今开 11.5",
+		"2 只", "00700.HK · 港元 · " + oldTime.Format("01-02 15:04"), "19", "今开 —", "-5.00%",
+		"浦发银行", "600000", "10", "+11.11%", "今开 12.5",
+		"1 只自选证券行情更新失败",
+	} {
+		assertText(label)
+	}
+	for _, unintended := range []string{"持有股数", "今开 18", "+5.56%", "-20.00%"} {
+		if view.HasText(unintended) {
+			t.Fatalf("unexpected favorite value %q in %q", unintended, view.Texts())
+		}
+	}
+	for _, label := range []string{"菜单栏持仓明细", "菜单栏自选明细"} {
+		list, ok := view.AccessByRole(ui.RoleList, label)
+		if !ok || list.Offscreen || list.Bounds.X+list.Bounds.W > menuBarWidth {
+			t.Fatalf("missing or overflowing list %q: %+v", label, list)
+		}
+	}
+
+	// Verify two-line row alignment and readable native height inside 270pt width.
+	nameBounds, _ := view.Find("农业银行")
+	currentBounds, _ := view.Find("12")
+	returnBounds, _ := view.Find("+20.00%")
+	costBounds, _ := view.Find("成本 10")
+	openBounds, _ := view.Find("今开 11.5")
+	if currentBounds.H < 13 || nameBounds.X+nameBounds.W > currentBounds.X ||
+		currentBounds.X+currentBounds.W > returnBounds.X || returnBounds.X+returnBounds.W > menuBarWidth ||
+		costBounds.Y < currentBounds.Y+currentBounds.H || costBounds.X+costBounds.W > openBounds.X ||
+		openBounds.X+openBounds.W > menuBarWidth {
+		t.Fatalf("holding row layout invalid: name=%+v current=%+v return=%+v cost=%+v open=%+v",
+			nameBounds, currentBounds, returnBounds, costBounds, openBounds)
+	}
+
+	favRate, _ := view.Find("+11.11%")
+	if favRate.W <= 0 || favRate.X+favRate.W > menuBarWidth {
+		t.Fatalf("daily change is outside the flyout: %+v", favRate)
+	}
+
+	for _, label := range []string{"CNY", "HKD"} {
+		if err := view.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, label := range []string{
+		"总市值（港元）", "1 只 · 港元", "2000.00", "+995.00", "+50.00",
+		"20", "+99.00%", "成本 10.05", "今开 18.75", "今开 12.5", "+11.11%",
+	} {
+		assertText(label)
+	}
+	if view.HasText("农业银行") || a.portfolio.currency != "HKD" {
+		t.Fatalf("holdings did not follow the currency switch: %q", view.Texts())
+	}
+	quote := a.portfolio.quotes[hkd.Instrument()]
+	quote.Last.At = oldTime
+	a.portfolio.quotes[hkd.Instrument()] = quote
+	view.Frame()
+	if view.HasText("今开 18.75") {
+		t.Fatalf("previous opening price displayed as today's: %q", view.Texts())
+	}
+	assertText("20")
+
+	for i := range 8 {
+		stock := market.Stock{Code: fmt.Sprintf("600%03d", i+1), Name: fmt.Sprintf("测试股票 %d", i+1), Exchange: "SH"}
+		if err := a.market.watch.Update(market.WatchEntry{Stock: stock, Favorite: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view.Frame()
+	list, ok := view.AccessByRole(ui.RoleList, "菜单栏自选明细")
+	if !ok || list.Offscreen {
+		t.Fatalf("favorites list is missing: %+v", list)
+	}
+	view.Scroll(list.Bounds.X+60, list.Bounds.Y+60, 0, 700)
+	last, found := view.Find("测试股票 8")
+	if !found || last.H <= 0 {
+		t.Fatalf("scroll did not reveal the end of favorites: %q", view.Texts())
+	}
+	assertText("总市值（港元）")
+}
+
+func TestMenuBarLargeNumbersAndStates(t *testing.T) {
+	a := newMenuBarFixture(t)
+	now := time.Now().In(market.Beijing)
+	moutai := market.Stock{Code: "600519", Name: "贵州茅台", Exchange: "SH"}
+	if err := a.portfolio.ledger.Upsert(portfolio.Trade{
+		Instrument: moutai.Instrument(), Name: moutai.Name, Side: portfolio.Buy,
+		At: now.AddDate(0, 0, -5), Quantity: 6800, Price: 10_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.portfolio.quotes = map[market.Instrument]market.Quote{
+		moutai.Instrument(): {
+			PreviousClose: 18_000_000, Open: 18_208_800,
+			Last: market.MinuteQuote{Price: 18_505_500, At: now},
+		},
+	}
+	view := ui.NewTester(a.menuBarView, menuBarWidth, menuBarMaxHeight)
+	for _, metric := range []string{
+		"12583740.00", "+5783740.00", "+343740.00", "+2.81%",
+		"1850.55", "+85.06%", "成本 1000", "今开 1820.88",
+	} {
+		bounds, found := view.Find(metric)
+		if !found || bounds.W <= 0 || bounds.X+bounds.W > menuBarWidth {
+			t.Fatalf("large metric %q missing or overflowing 270pt width: %+v in %q", metric, bounds, view.Texts())
+		}
+	}
+
+	a.portfolio.refreshing = true
+	view.Frame()
+	refresh, ok := view.AccessByRole(ui.RoleButton, "刷新")
+	if !ok || !refresh.Disabled || !view.HasText("正在更新持仓行情…") {
+		t.Fatalf("missing portfolio refreshing feedback: button=%+v texts=%q", refresh, view.Texts())
+	}
+	a.portfolio.refreshing = false
+
+	a.portfolio.ledgerError = "成交簿文件损坏"
+	a.market.watchError = errors.New("自选读取失败")
+	view.Frame()
+	for _, msg := range []string{"成交簿文件损坏", "自选读取失败"} {
+		if !view.HasText(msg) {
+			t.Fatalf("missing error %q in %q", msg, view.Texts())
+		}
+	}
+	if openMain, ok := view.AccessByRole(ui.RoleButton, "打开主窗口"); !ok || openMain.Offscreen {
+		t.Fatalf("open main window unreachable in error state: %+v", openMain)
+	}
+}
+
+func TestFavoriteQuoteChangeMatchesDetailSummary(t *testing.T) {
+	stock := market.Stock{Code: "603026", Name: "胜华新材", Exchange: "SH"}
+	now := time.Now().In(market.Beijing)
+	theme := portfolioTheme.controls
+	cases := []struct {
+		name     string
+		quote    market.Quote
+		wantOpen string
+		wantPct  string
+	}{
+		{
+			name:     "with open and previous close",
+			quote:    market.Quote{PreviousClose: 401_500, Open: 396_900, Last: market.MinuteQuote{Price: 384_600, At: now}},
+			wantOpen: "39.69 元",
+			wantPct:  "-4.21%",
+		},
+		{
+			name:     "missing open still computes daily change",
+			quote:    market.Quote{PreviousClose: 401_500, Last: market.MinuteQuote{Price: 384_600, At: now}},
+			wantOpen: "—",
+			wantPct:  "-4.21%",
+		},
+		{
+			name:     "missing previous close hides change",
+			quote:    market.Quote{Open: 396_900, Last: market.MinuteQuote{Price: 384_600, At: now}},
+			wantOpen: "39.69 元",
+			wantPct:  "—",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cells := favoriteQuoteCells(stock, quoteResult{quote: tc.quote}, now, theme)
+			_, detailPercent := quoteSummary(tc.quote, nil).change()
+			detailText := scalar(detailPercent, "%", true)
+			if cells.openText != tc.wantOpen || cells.changeText != tc.wantPct || cells.changeText != detailText {
+				t.Fatalf("cells=(open=%q change=%q), detail=%q, want=(%q %q)",
+					cells.openText, cells.changeText, detailText, tc.wantOpen, tc.wantPct)
+			}
+		})
+	}
+}
+
+func TestMenuBarHidesClearedPositions(t *testing.T) {
+	a := newMenuBarFixture(t)
+	now := time.Now().In(market.Beijing)
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, market.Beijing)
+	clearedCNY := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+	for _, trade := range []portfolio.Trade{
+		{Instrument: clearedCNY.Instrument(), Name: clearedCNY.Name, Side: portfolio.Buy, At: dayStart, Quantity: 100, Price: 100_000},
+		{Instrument: clearedCNY.Instrument(), Name: clearedCNY.Name, Side: portfolio.Sell, At: dayStart, Quantity: 100, Price: 105_000},
+	} {
+		if err := a.portfolio.ledger.Upsert(trade); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.refreshPortfolio()
+	if len(a.portfolio.snapshot.Rows) != 1 || a.portfolio.snapshot.Rows[0].Quantity != 0 {
+		t.Fatalf("expected one cleared-today snapshot row, got %+v", a.portfolio.snapshot.Rows)
+	}
+	view := ui.NewTester(a.menuBarView, menuBarWidth, menuBarMaxHeight)
+	if _, ok := view.AccessByRole(ui.RoleDisclosure, "持仓"); ok || view.HasText(clearedCNY.Name) || view.HasText("当日清仓") {
+		t.Fatalf("cleared-only holdings section should stay hidden: %q", view.Texts())
+	}
+	if !view.HasText("+50.00") {
+		t.Fatalf("overview should retain today's realized P&L: %q", view.Texts())
+	}
+
+	heldCNY := market.Stock{Code: "601398", Name: "工商银行", Exchange: "SH"}
+	clearedHKD := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+	for _, trade := range []portfolio.Trade{
+		{Instrument: heldCNY.Instrument(), Name: heldCNY.Name, Side: portfolio.Buy, At: dayStart, Quantity: 100, Price: 100_000},
+		{Instrument: clearedHKD.Instrument(), Name: clearedHKD.Name, Side: portfolio.Buy, At: dayStart, Quantity: 100, Price: 200_000},
+		{Instrument: clearedHKD.Instrument(), Name: clearedHKD.Name, Side: portfolio.Sell, At: dayStart, Quantity: 100, Price: 210_000},
+	} {
+		if err := a.portfolio.ledger.Upsert(trade); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.refreshPortfolio()
+	view.Frame()
+	if !view.HasText("1 只 · 元") || !view.HasText(heldCNY.Name) || view.HasText(clearedCNY.Name) || view.HasText("当日清仓") {
+		t.Fatalf("holdings list should exclude cleared-today positions: %q", view.Texts())
+	}
+
+	for _, label := range []string{"CNY", "HKD"} {
+		if err := view.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := view.AccessByRole(ui.RoleDisclosure, "持仓"); ok || view.HasText(clearedHKD.Name) {
+		t.Fatalf("currency with only cleared positions should hide holdings section: %q", view.Texts())
+	}
+	if !view.HasText("总市值（港元）") || !view.HasText("+100.00") {
+		t.Fatalf("HKD overview should still display realized P&L: %q", view.Texts())
+	}
+}
+
+func TestMenuBarNavigationAndContextMenu(t *testing.T) {
+	a := newMenuBarFixture(t)
+	now := time.Now().In(market.Beijing).Truncate(time.Minute)
+	cny := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+	etf := market.Instrument{Kind: market.ETFKind, Code: "512880"}
+	hkd := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+	fav := market.Stock{Code: "600000", Name: "浦发银行", Exchange: "SH"}
+
+	for _, trade := range []portfolio.Trade{
+		{Instrument: cny.Instrument(), Name: cny.Name, Side: portfolio.Buy, At: now.AddDate(0, 0, -2), Quantity: 100, Price: 100_000},
+		{Instrument: etf, Name: "证券ETF国泰", Side: portfolio.Buy, At: now.AddDate(0, 0, -2), Quantity: 200, Price: 10_000},
+		{Instrument: hkd.Instrument(), Name: hkd.Name, Side: portfolio.Buy, At: now.AddDate(0, 0, -2), Quantity: 100, Price: 4_000_000},
+	} {
+		if err := a.portfolio.ledger.Upsert(trade); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.portfolio.quotes = map[market.Instrument]market.Quote{
+		cny.Instrument(): {PreviousClose: 110_000, Open: 112_000, Last: market.MinuteQuote{Price: 120_000, At: now}},
+		etf:              {PreviousClose: 11_000, Open: 11_200, Last: market.MinuteQuote{Price: 12_000, At: now}},
+		hkd.Instrument(): {PreviousClose: 4_050_000, Open: 4_080_000, Last: market.MinuteQuote{Price: 4_100_000, At: now}},
+	}
+	if err := a.market.watch.Update(market.WatchEntry{
+		Stock: fav, Favorite: true, Rules: [2]market.PriceAlert{{Target: 115_000}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.menuBar.mergeQuotes([]market.Instrument{fav.Instrument()}, []quoteResult{
+		{quote: market.Quote{PreviousClose: 100_000, Open: 102_000, Last: market.MinuteQuote{Price: 105_000, At: now}}},
+	})
+
+	menu := ui.NewTester(a.menuBarView, menuBarWidth, menuBarMaxHeight)
+	main := ui.NewTester(a.view, windowWidth, windowHeight)
+
+	// Switching currency inside the overview card must not navigate the main window.
+	a.tab = marketTab
+	for _, label := range []string{"CNY", "HKD"} {
+		if err := menu.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.tab != marketTab || a.portfolio.currency != "HKD" {
+		t.Fatalf("currency switch navigated unexpectedly: tab=%d currency=%q", a.tab, a.portfolio.currency)
+	}
+	for _, label := range []string{"HKD", "CNY"} {
+		if err := menu.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Clicking market value or P&L metrics opens the portfolio main overview and clears stale subviews/modals.
+	for _, target := range []string{"总市值（元）", "1440.00", "浮动盈亏", "+240.00", "当日盈亏", "+120.00"} {
+		a.tab = marketTab
+		a.settings.open = true
+		a.portfolio.showHistory = true
+		a.portfolio.editing = true
+		a.openStock(&a.portfolio.positions, cny, nil)
+		if err := menu.Click(target); err != nil {
+			t.Fatalf("click %q: %v", target, err)
+		}
+		if a.tab != portfolioTab || a.portfolio.showHistory || a.portfolio.positions.detail != nil || a.settings.open || a.portfolio.editing {
+			t.Fatalf("click %q did not land on clean portfolio overview: tab=%d history=%v detail=%v settings=%v editing=%v",
+				target, a.tab, a.portfolio.showHistory, a.portfolio.positions.detail, a.settings.open, a.portfolio.editing)
+		}
+		for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+			main.SetSize(size[0], size[1])
+			main.Frame()
+			_, settingsDialog := main.AccessByRole(ui.RoleDialog, "设置")
+			if !main.HasText("持仓概览") || settingsDialog || main.HasText("返回持仓") {
+				t.Fatalf("unexpected portfolio overview at %v: %q", size, main.Texts())
+			}
+		}
+	}
+	a.tab = marketTab
+	if err := menu.Click("打开持仓概览"); err != nil {
+		t.Fatal(err)
+	}
+	a.tab = marketTab
+	menu.Key(0, ui.KeyEnter)
+	if a.tab != portfolioTab {
+		t.Fatalf("Enter on overview card did not open portfolio: tab=%d", a.tab)
+	}
+
+	// Left-clicking a holding opens its detail in portfolioTab and returns to that selected row.
+	a.portfolio.sort = ui.SortOrder{Column: valueColumn, Descending: false}
+	if err := menu.Click(cny.Name); err != nil {
+		t.Fatal(err)
+	}
+	if a.tab != portfolioTab || a.portfolio.positions.detail == nil || a.portfolio.positions.detail.stock.Code != cny.Code {
+		t.Fatalf("holding click did not open detail: tab=%d detail=%+v", a.tab, a.portfolio.positions.detail)
+	}
+	main.SetSize(windowWidth, windowHeight)
+	main.Frame()
+	if err := main.Click("返回"); err != nil {
+		t.Fatal(err)
+	}
+	if row, ok := main.AccessByRole(ui.RoleRow, cny.Name+" · "+cny.Code); !ok || !row.Selected {
+		t.Fatalf("returning from holding detail did not select %s: %+v", cny.Name, row)
+	}
+
+	// Left-clicking a favorite opens its detail in favoritesTab and returns to that selected row.
+	if err := menu.Click(fav.Name); err != nil {
+		t.Fatal(err)
+	}
+	if a.tab != favoritesTab || a.favorites.detail == nil || a.favorites.detail.stock.Code != fav.Code {
+		t.Fatalf("favorite click did not open detail: tab=%d detail=%+v", a.tab, a.favorites.detail)
+	}
+	main.Frame()
+	if err := main.Click("返回"); err != nil {
+		t.Fatal(err)
+	}
+	if row, ok := main.AccessByRole(ui.RoleRow, fav.Name+" "+fav.Code); !ok || !row.Selected {
+		t.Fatalf("returning from favorite detail did not select %s: %+v", fav.Name, row)
+	}
+
+	// Right-clicking for 提醒 opens stock detail + price alert modal on both holdings and favorites.
+	for _, tc := range []struct {
+		target   string
+		code     string
+		wantTab  int
+		wantRule string
+		newRule  string
+		wantSave int64
+	}{
+		{cny.Name, cny.Code, portfolioTab, "", "13.50", 135_000},
+		{fav.Name, fav.Code, favoritesTab, "11.50", "12.25", 122_500},
+	} {
+		if err := menu.RightClick(tc.target); err != nil {
+			t.Fatalf("right click %s: %v", tc.target, err)
+		}
+		if err := menu.ChooseMenuItem("提醒"); err != nil {
+			t.Fatal(err)
+		}
+		detail := a.portfolio.positions.detail
+		if tc.wantTab == favoritesTab {
+			detail = a.favorites.detail
+		}
+		if a.tab != tc.wantTab || detail == nil || detail.stock.Code != tc.code || !detail.editingAlerts ||
+			detail.alertInput[market.AlertAbove] != tc.wantRule {
+			t.Fatalf("alert editor for %s: tab=%d detail=%+v", tc.target, a.tab, detail)
+		}
+		for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+			main.SetSize(size[0], size[1])
+			main.Frame()
+			if !main.HasText("价格提醒") || !main.HasText("涨到（元）") {
+				t.Fatalf("alert modal missing at %v: %q", size, main.Texts())
+			}
+		}
+		detail.alertInput[market.AlertAbove] = tc.newRule
+		main.Frame()
+		if err := main.Click("保存"); err != nil {
+			t.Fatal(err)
+		}
+		if detail.editingAlerts || a.market.watch.Entry(tc.code).Rules[market.AlertAbove].Target != tc.wantSave {
+			t.Fatalf("alert rule for %s not saved: %+v", tc.target, a.market.watch.Entry(tc.code))
+		}
+	}
+
+	// Right-clicking holdings (ETF & HKD) and favorites opens context menu with 新增成交 and 提醒.
+	for _, tc := range []struct {
+		currency   string
+		target     string
+		instrument market.Instrument
+		priceField string
+		isETF      bool
+	}{
+		{"CNY", "证券ETF国泰", etf, "成交价（元）", true},
+		{"HKD", hkd.Name, hkd.Instrument(), "成交价（港元）", false},
+		{"CNY", fav.Name, fav.Instrument(), "成交价（元）", false},
+	} {
+		if a.portfolio.currency != tc.currency {
+			for _, label := range []string{a.portfolio.currency, tc.currency} {
+				if err := menu.Click(label); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := menu.RightClick(tc.target); err != nil {
+			t.Fatalf("right click %s: %v", tc.target, err)
+		}
+		if got := menu.Menu(); !slices.Equal(got, []string{"新增成交", "提醒"}) {
+			t.Fatalf("menu for %s = %v, want [新增成交 提醒]", tc.target, got)
+		}
+		if err := menu.ChooseMenuItem("新增成交"); err != nil {
+			t.Fatal(err)
+		}
+		if a.tab != portfolioTab || !a.portfolio.editing || a.portfolio.form.side != portfolio.Buy || a.portfolio.form.code != tc.instrument.Code {
+			t.Fatalf("trade form state for %s: tab=%d editing=%v form=%+v", tc.target, a.tab, a.portfolio.editing, a.portfolio.form)
+		}
+		for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+			main.SetSize(size[0], size[1])
+			main.Frame()
+			if field, ok := main.AccessByRole(ui.RoleTextField, tc.priceField); !ok || field.Bounds.H < fieldHeight {
+				t.Fatalf("missing %s for %s at %v: %+v", tc.priceField, tc.target, size, field)
+			}
+			if _, hasNameInput := main.AccessByRole(ui.RoleTextField, "证券简称"); hasNameInput != tc.isETF {
+				t.Fatalf("ETF name input=%v for %s, want %v", hasNameInput, tc.target, tc.isETF)
+			}
+		}
+		before := len(a.portfolio.ledger.Trades())
+		a.portfolio.form.quantity, a.portfolio.form.price = "100", "12"
+		main.Frame()
+		if err := main.Click("保存成交"); err != nil {
+			t.Fatal(err)
+		}
+		trades := a.portfolio.ledger.Trades()
+		if len(trades) != before+1 || trades[len(trades)-1].Instrument != tc.instrument {
+			t.Fatalf("saved trade for %s = %+v, want %+v", tc.target, trades[len(trades)-1], tc.instrument)
+		}
+	}
+}
+
+func TestMenuBarFlyoutUsesNonPopoverPanel(t *testing.T) {
+	a := &app{}
+	tray := &mygo.Tray{}
+	opts := a.menuBarFlyoutOptions(tray)
+	if opts.Tray != tray || opts.Popover || !opts.Focusable || !opts.FitContent ||
+		!opts.Shadow || opts.CornerRadius != cardRadius || opts.Gap != spaceXS ||
+		opts.Placement != mygo.PlacementBottom || opts.Width != menuBarWidth ||
+		opts.MinWidth != menuBarWidth || opts.MaxWidth != menuBarWidth ||
+		opts.Height != menuBarMaxHeight || opts.MaxHeight != menuBarMaxHeight ||
+		opts.Content == nil {
+		t.Fatalf("unexpected menu bar flyout options: %+v", opts)
+	}
+}

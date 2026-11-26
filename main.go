@@ -1,0 +1,141 @@
+package main
+
+import (
+	"context"
+	"log"
+	"time"
+
+	"adata/internal/market"
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+)
+
+const (
+	marketTab = iota
+	favoritesTab
+	portfolioTab
+)
+
+type app struct {
+	window    *mygo.Window
+	ctx       context.Context
+	data      market.Data
+	dataError error
+	tab       int
+	market    marketPage
+	favorites stockBrowser
+	portfolio portfolioPage
+	settings    appSettings
+	menuBar     menuBar
+	detailCache stockDetailCache
+	chartPlot   ui.Handle
+
+	windowHasShown  bool
+	windowWasHidden bool
+}
+
+func (a *app) view(c *ui.Context) {
+	if a.window != nil {
+		hidden := c.WindowHidden()
+		if a.windowWasHidden && !hidden {
+			a.window.Update(a.refreshMainWindow)
+		}
+		a.windowWasHidden = a.windowHasShown && hidden
+		a.windowHasShown = a.windowHasShown || (!hidden && a.window.IsVisible())
+	}
+
+	theme := a.screenTheme()
+	prefs := c.Preferences()
+	prefs.Accent = ui.Transparent
+	c.SetTheme(theme.controls.WithPreferences(prefs))
+	ui.Column(c).Fill().Gap(spaceLG).Padding(spaceLG, spaceXL, spaceXL).
+		LinearGradient(ui.LinearGradient{From: theme.top, To: c.Theme().Background, Angle: 180, End: 0.66}).
+		Children(func() {
+			a.navigation(c)
+			switch a.tab {
+			case favoritesTab:
+				a.favoritesView(c)
+			case portfolioTab:
+				a.portfolioView(c)
+			default:
+				a.marketView(c)
+			}
+			a.settingsView(c)
+		})
+}
+
+func (a *app) refreshMainWindow() {
+	a.refreshFavoritesAndPortfolio()
+	detail := a.market.detail
+	switch a.tab {
+	case favoritesTab:
+		detail = a.favorites.detail
+	case portfolioTab:
+		detail = a.portfolio.positions.detail
+	}
+	if detail != nil {
+		a.refreshStockRealtime(detail, true)
+	}
+}
+
+func (a *app) selectInitialTab() {
+	if a.portfolio.ledgerError == "" {
+		if err := a.portfolio.openLedger(); err != nil {
+			a.portfolio.ledgerError = err.Error()
+		} else {
+			a.portfolio.revalue(time.Now())
+		}
+	}
+	switch {
+	case a.portfolio.hasHoldings():
+		a.tab = portfolioTab
+	case a.market.watch != nil && len(a.market.watch.Favorites()) > 0:
+		a.tab = favoritesTab
+	default:
+		a.tab = marketTab
+	}
+}
+
+func main() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	data, dataError := market.OpenData()
+	a := &app{ctx: ctx, data: data, dataError: dataError}
+	mygo.App.WhenReady(func() {
+		a.openSearchHistory()
+		a.openDetailCache()
+		a.openWatch()
+		a.selectInitialTab()
+		bg := marketBase
+		if a.tab == portfolioTab {
+			bg = portfolioBase
+		}
+		a.window = mygo.NewWindow(mygo.WindowOptions{
+			Title: "aData · 沪深港行情", Width: windowWidth, Height: windowHeight,
+			MinWidth: minWindowWidth, MinHeight: minWindowHeight,
+			TitleBarStyle: mygo.TitleBarHiddenInset, BackgroundColor: bg,
+			Content: ui.View(a.view),
+		})
+		a.window.OnClosed(func() {
+			cancel()
+			a.market.history.close()
+			if a.market.watch != nil {
+				_ = a.market.watch.Close()
+			}
+			if a.portfolio.ledger != nil {
+				_ = a.portfolio.ledger.Close()
+			}
+		})
+		if a.tab == portfolioTab {
+			a.openPortfolio()
+		} else if a.tab == favoritesTab {
+			a.openFavorites()
+		}
+		a.installMenuBar()
+		a.installAlertNotifications()
+		a.startPriceAlerts()
+	})
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
