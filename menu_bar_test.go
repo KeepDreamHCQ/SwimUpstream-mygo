@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"adata/internal/market"
-	"adata/internal/portfolio"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 func newMenuBarFixture(t *testing.T) *app {

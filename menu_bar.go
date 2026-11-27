@@ -12,11 +12,11 @@ import (
 	"slices"
 	"time"
 
-	"adata/internal/localfile"
-	"adata/internal/market"
-	"adata/internal/portfolio"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/localfile"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 //go:embed resources/menu-bar-icon.png
@@ -89,7 +89,7 @@ func (a *app) installMenuBar() {
 		return
 	}
 	tray, err := mygo.NewTray(mygo.TrayOptions{
-		ID: "adata-overview", Icon: menuBarIcon, IconIsTemplate: true, ToolTip: menuBarToolTip,
+		ID: "swimupstream-overview", Icon: menuBarIcon, IconIsTemplate: true, ToolTip: menuBarToolTip,
 	})
 	if err != nil {
 		log.Printf("无法创建菜单栏图标 · %v", err)

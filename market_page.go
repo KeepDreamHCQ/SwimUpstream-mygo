@@ -6,12 +6,13 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"adata/internal/market"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/market"
 )
 
 type marketRead[T any] struct {
@@ -62,6 +63,7 @@ type browseMode int
 const (
 	marketLanding browseMode = iota
 	marketMatches
+	marketPopular
 )
 
 type stockBrowser struct {
@@ -94,6 +96,7 @@ type marketPage struct {
 	search       marketRead[[]market.Stock]
 	cancelSearch context.CancelFunc
 	matches      []market.Stock
+	popular      marketRead[[]market.PopularStock]
 
 	watch             *market.WatchList
 	watchError        error
@@ -155,6 +158,42 @@ func (p *marketPage) showMatches(matches []market.Stock) {
 	p.mode, p.matches = marketMatches, matches
 	p.selected, p.err = -1, nil
 	p.table = ui.ListState{}
+}
+
+func (a *app) openPopular() {
+	p := &a.market
+	p.stopSearch()
+	p.mode, p.matches, p.err = marketPopular, nil, nil
+	p.selected, p.returned = -1, false
+	p.table = ui.ListState{}
+	a.loadPopular(false)
+}
+
+func (a *app) loadPopular(force bool) {
+	p := &a.market
+	if entry, ok := a.detailCache.popular(); ok && entry.At.After(p.popular.at) {
+		p.popular.value, p.popular.at, p.popular.err = entry.Value, entry.At, nil
+	}
+	stale := force || p.popular.err != nil || !fixedFresh(p.popular.at, time.Now(), popularMaxAge)
+	readSection(a, a.ctx, &p.popular, stale, market.Popularity, func(rows []market.PopularStock, at time.Time) {
+		a.detailCache.savePopular(rows, at)
+	})
+}
+
+func (a *app) popularStock(row market.PopularStock) market.Stock {
+	if i := slices.IndexFunc(a.market.catalog.value, func(s market.Stock) bool { return s.Code == row.Code }); i >= 0 {
+		stock := a.market.catalog.value[i]
+		if stock.Name == "" {
+			stock.Name = row.Name
+		}
+		return stock
+	}
+	stock := market.SecurityByCode(row.Code)
+	if stock.Code == "" {
+		stock.Code = row.Code
+	}
+	stock.Name = row.Name
+	return stock
 }
 
 func (a *app) loadLocalStocks() {
@@ -316,6 +355,9 @@ func (p *stockBrowser) closeStock() {
 	if p.detail != nil {
 		p.detail.cancel()
 		p.detail.editingAlerts = false
+		p.detail.replayOpen = false
+		p.detail.boardOpen = false
+		p.detail.seatOpen = false
 		p.returned = true
 		p.detail = nil
 	}
@@ -327,13 +369,17 @@ func (a *app) marketView(c *ui.Context) {
 		a.stockDetailView(c, &p.stockBrowser)
 		return
 	}
-	if p.mode == marketLanding {
+	switch p.mode {
+	case marketLanding:
 		ui.Column(c).Key("market-landing").FillWidth().Grow(1).MinHeight(0).Gap(spaceLG).
 			AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 			pageTitle(c, "沪深港行情").Font("Songti SC").FontWeight(500)
 			a.marketControls(c)
 			a.marketBrowseStatus(c)
 		})
+		return
+	case marketPopular:
+		a.popularPageView(c)
 		return
 	}
 	const title = "搜索结果"
@@ -351,6 +397,100 @@ func (a *app) marketView(c *ui.Context) {
 	})
 	if returnHome {
 		p.showLanding()
+	}
+}
+
+func (a *app) popularPageView(c *ui.Context) {
+	p := &a.market
+	returnHome := false
+	openRow := -1
+	rows := p.popular.value
+	ui.Column(c).Key("market-popular").FillWidth().Grow(1).MinHeight(0).Gap(spaceSM).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(spaceSM).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(spaceSM).Children(func() {
+				returnHome = secondaryAction(c, "返回首页").Clicked()
+				pageTitle(c, "热度排名")
+			})
+			if secondaryAction(c, "刷新").Disabled(p.popular.busy()).Clicked() {
+				a.loadPopular(true)
+			}
+		})
+		if len(rows) == 0 {
+			p.returned = false
+			if p.popular.busy() {
+				emptyPanel(c, "正在加载热度排名…")
+				return
+			}
+			readFeedback(c, "热度排名", p.popular, func() { a.loadPopular(true) })
+			emptyPanel(c, "暂无热度排名数据")
+			return
+		}
+		readFeedback(c, "热度排名", p.popular, func() { a.loadPopular(true) })
+		status := fmt.Sprintf("同花顺热股 · 共 %d 只", len(rows))
+		if p.popular.err == nil && !p.popular.at.IsZero() {
+			status += fmt.Sprintf(" · %s 获取（北京时间）", p.popular.at.In(market.Beijing).Format("01-02 15:04"))
+		}
+		statusLabel(c, status)
+		if p.selected >= len(rows) {
+			p.selected = -1
+		}
+		if p.table.Selected == nil {
+			p.selected = -1
+			p.table.Selected = &p.selected
+		}
+		p.table.Key = func(i int) any { return rows[i].Code }
+		p.table.Label = func(i int) string {
+			item := rows[i]
+			name := item.Name
+			if name == "" {
+				name = item.Code
+			}
+			return fmt.Sprintf("第 %d 名 %s %s", item.Rank, name, item.Code)
+		}
+		columns := []ui.TableColumn{
+			{Title: "排名", Width: 60, Align: ui.End},
+			{Title: "代码", Width: 100},
+			{Title: "简称", MinWidth: 100},
+			{Title: "涨跌幅", Width: 100, Align: ui.End},
+			{Title: "热度", Width: 100, Align: ui.End},
+		}
+		table := dataTable(c, marketTheme, "同花顺热股百强", &p.table, columns, len(rows), func(row, col int) {
+			cell := ui.Row(c).Grow(1).MinWidth(0).AlignSelf(ui.Stretch).AlignItems(ui.Center).
+				Justify(columns[col].Align).Cursor(ui.CursorPointer).Children(func() {
+				item := rows[row]
+				name := item.Name
+				if name == "" {
+					name = item.Code
+				}
+				switch col {
+				case 0:
+					analysisCell(c, strconv.Itoa(item.Rank))
+				case 1:
+					analysisCell(c, item.Code).Tooltip(name + " · " + item.Code)
+				case 2:
+					ui.Text(c, name).FontWeight(600).Underline().SingleLine().Ellipsis("…").Tooltip(name)
+				case 3:
+					analysisCell(c, scalar(item.Change, "%", true)).TextColor(numberColor(c, item.Change))
+				case 4:
+					analysisCell(c, item.Heat)
+				}
+			})
+			if cell.RowClicked() {
+				openRow = row
+			}
+		})
+		if p.returned {
+			p.table.Focus(c)
+			p.returned = false
+		}
+		if openRow < 0 && table.Submitted() {
+			openRow = p.selected
+		}
+	})
+	if returnHome {
+		p.showLanding()
+	} else if openRow >= 0 && openRow < len(rows) {
+		a.openStock(&p.stockBrowser, a.popularStock(rows[openRow]))
 	}
 }
 
@@ -531,6 +671,9 @@ func (a *app) marketControls(c *ui.Context) {
 				panel.MaxHeight(min(240, height/3-spaceXL))
 			},
 		})
+		if p.mode == marketLanding && secondaryAction(c, "热度排名").Clicked() {
+			a.openPopular()
+		}
 	})
 }
 

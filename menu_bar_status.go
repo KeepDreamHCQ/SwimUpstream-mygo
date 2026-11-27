@@ -14,15 +14,15 @@ import (
 	"sync"
 	"time"
 
-	"adata/internal/market"
-	"adata/internal/portfolio"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/gofont/gobold"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
-const menuBarToolTip = "aData 行情概览"
+const menuBarToolTip = "SwimUpstream 行情概览"
 
 type statusBarSettings struct {
 	ShowPrices bool            `json:"show_prices,omitempty"`

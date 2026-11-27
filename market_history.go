@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"adata/internal/localfile"
+	"swimupstream/internal/localfile"
 )
 
 const searchHistoryLimit = 20
@@ -22,9 +22,9 @@ type searchHistory struct {
 }
 
 func (a *app) openSearchHistory() {
-	dir, err := os.UserConfigDir()
+	dir, err := localfile.ConfigDir()
 	if err == nil {
-		err = a.market.history.load(filepath.Join(dir, "aData", "search-history.json"))
+		err = a.market.history.load(filepath.Join(dir, "search-history.json"))
 	}
 	if err != nil {
 		a.market.history.err = fmt.Errorf("无法读取搜索记录 · %w", err)
@@ -35,7 +35,7 @@ func (h *searchHistory) load(path string) error {
 	lock, err := localfile.Lock(path)
 	if err != nil {
 		if errors.Is(err, localfile.ErrLocked) {
-			return errors.New("另一个 aData 实例正在使用搜索记录")
+			return errors.New("另一个 SwimUpstream 实例正在使用搜索记录")
 		}
 		return err
 	}

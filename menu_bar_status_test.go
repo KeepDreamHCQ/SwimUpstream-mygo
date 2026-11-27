@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"adata/internal/market"
-	"adata/internal/portfolio"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 func TestStatusBarQuotesUseSharedRefresh(t *testing.T) {

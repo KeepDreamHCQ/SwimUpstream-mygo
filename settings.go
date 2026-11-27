@@ -10,12 +10,12 @@ import (
 	"path/filepath"
 	"slices"
 
-	"adata/internal/localfile"
-	"adata/internal/market"
-	"adata/internal/portfolio"
-	"adata/internal/statement"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/localfile"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
+	"swimupstream/internal/statement"
 )
 
 const feeRateLabel = "服务费率（%）"
@@ -41,11 +41,11 @@ func (s *appSettings) filePath() (string, error) {
 	if s.path != "" {
 		return s.path, nil
 	}
-	dir, err := os.UserConfigDir()
+	dir, err := localfile.ConfigDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "aData", "settings.json"), nil
+	return filepath.Join(dir, "settings.json"), nil
 }
 
 func (s *appSettings) readFile() (settingsFile, error) {

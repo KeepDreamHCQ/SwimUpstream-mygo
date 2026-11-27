@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	alertCategoryID      = "adata.alert"
-	alertAckActionID     = "adata.alert.ack"
+	alertCategoryID      = "swimupstream.alert"
+	alertAckActionID     = "swimupstream.alert.ack"
 	alertDefaultActionID = "com.apple.UNNotificationDefaultActionIdentifier"
 
 	nsUTF8StringEncoding        = 4
@@ -135,7 +135,7 @@ func initDarwinNotifications() {
 		if proto := objc.GetProtocol("UNUserNotificationCenterDelegate"); proto != nil {
 			protocols = append(protocols, proto)
 		}
-		cls, err := objc.RegisterClass("ADataNotificationDelegate", objc.GetClass("NSObject"), protocols, nil, []objc.MethodDef{
+		cls, err := objc.RegisterClass("SwimUpstreamNotificationDelegate", objc.GetClass("NSObject"), protocols, nil, []objc.MethodDef{
 			{
 				Cmd: objc.RegisterName("userNotificationCenter:willPresentNotification:withCompletionHandler:"),
 				Fn: func(_ objc.ID, _ objc.SEL, _, _ objc.ID, handler uintptr) {

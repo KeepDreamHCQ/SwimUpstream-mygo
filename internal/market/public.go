@@ -238,6 +238,50 @@ func (d Data) LatestQuotes(ctx context.Context, codes []string) map[string]Quote
 	return results
 }
 
+func parseSinaOrderBook(fields []string, at time.Time) *OrderBook {
+	if len(fields) < 30 {
+		return nil
+	}
+	var book OrderBook
+	book.At = at
+	for i := range 5 {
+		if vol := quoteNumber(fields[10+i*2]); vol != nil {
+			book.Buy[i].Volume = *vol
+		}
+		book.Buy[i].Price = priceUnits(fields[11+i*2])
+		if vol := quoteNumber(fields[20+i*2]); vol != nil {
+			book.Sell[i].Volume = *vol
+		}
+		book.Sell[i].Price = priceUnits(fields[21+i*2])
+	}
+	if !book.Valid() {
+		return nil
+	}
+	return &book
+}
+
+func parseTencentOrderBook(fields []string, shareFactor float64, at time.Time) *OrderBook {
+	if len(fields) < 29 {
+		return nil
+	}
+	var book OrderBook
+	book.At = at
+	for i := range 5 {
+		book.Buy[i].Price = priceUnits(fields[9+i*2])
+		if vol := quoteNumber(fields[10+i*2]); vol != nil {
+			book.Buy[i].Volume = *vol * shareFactor
+		}
+		book.Sell[i].Price = priceUnits(fields[19+i*2])
+		if vol := quoteNumber(fields[20+i*2]); vol != nil {
+			book.Sell[i].Volume = *vol * shareFactor
+		}
+	}
+	if !book.Valid() {
+		return nil
+	}
+	return &book
+}
+
 func sinaSnapshot(stock Stock, fields []string) (Stock, Quote, error) {
 	if len(fields) < 32 || strings.TrimSpace(fields[0]) == "" {
 		return Stock{}, Quote{}, errors.New("新浪未返回有效证券信息")
@@ -249,6 +293,7 @@ func sinaSnapshot(stock Stock, fields []string) (Stock, Quote, error) {
 		PreviousClose: priceUnits(fields[2]), Open: priceUnits(fields[1]),
 		High: priceUnits(fields[4]), Low: priceUnits(fields[5]),
 		Volume: quoteNumber(fields[8]), Amount: quoteNumber(fields[9]),
+		OrderBook: parseSinaOrderBook(fields, at),
 	}, nil
 }
 
@@ -272,6 +317,285 @@ func tencentHKSnapshot(stock Stock, fields []string) (Stock, Quote, error) {
 		PreviousClose: priceUnits(fields[4]), Open: priceUnits(fields[5]),
 		High: priceUnits(fields[33]), Low: priceUnits(fields[34]),
 		Volume: quoteNumber(fields[36]), Amount: quoteNumber(fields[37]),
+		OrderBook: parseTencentOrderBook(fields, 1, at),
+	}, nil
+}
+
+func (d Data) QuoteMeta(ctx context.Context, stock Stock) (QuoteMeta, error) {
+	if canonical := SecurityByCode(stock.Code); canonical.Code != "" {
+		stock = canonical
+	}
+	if stock.Code == "" {
+		return QuoteMeta{}, errSecurityNotFound
+	}
+	sym := providerSymbol(stock)
+	prefix, varPrefix, shareFactor := "", "v_", 100.0
+	if stock.Exchange == "HK" {
+		prefix, varPrefix, shareFactor = "r_", "v_r_", 1.0
+	}
+	var meta QuoteMeta
+	var tencentErr error
+	if body, err := d.publicGet(ctx, TencentSource, "https://qt.gtimg.cn/q="+prefix+sym, ""); err == nil {
+		if assignments, parseErr := quoteAssignments(body); parseErr == nil {
+			if fields, fErr := assignmentFields(assignments, varPrefix+sym, "~"); fErr == nil && len(fields) >= 47 {
+				var at time.Time
+				if len(fields) > 30 {
+					stamp := strings.ReplaceAll(strings.TrimSpace(fields[30]), "/", "")
+					if len(stamp) >= 14 {
+						at, _ = time.ParseInLocation("20060102150405", stamp[:14], Beijing)
+					}
+				}
+				meta.OrderBook = parseTencentOrderBook(fields, shareFactor, at)
+				meta.Turnover = quoteNumber(fields[38])
+				if pe := finiteNumber(fields[39]); pe != nil && *pe != 0 {
+					meta.PE = pe
+				}
+				if fmc := quoteNumber(fields[44]); fmc != nil && *fmc > 0 {
+					v := *fmc * 1e8
+					meta.FloatMarketCap = &v
+				}
+				if tmc := quoteNumber(fields[45]); tmc != nil && *tmc > 0 {
+					v := *tmc * 1e8
+					meta.TotalMarketCap = &v
+				}
+				if pb := finiteNumber(fields[46]); pb != nil && *pb != 0 {
+					meta.PB = pb
+				}
+				if len(fields) > 49 {
+					if vr := quoteNumber(fields[49]); vr != nil && *vr > 0 {
+						meta.VolumeRatio = vr
+					}
+				}
+				// ETF IOPV & premium rate when Tencent field 77 provides IOPV.
+				if stock.Instrument().Kind == ETFKind && len(fields) > 77 {
+					price := quoteNumber(fields[3])
+					iopv := quoteNumber(fields[77])
+					if price != nil && iopv != nil && *price > 0 && *iopv > 0 {
+						rate := (*price - *iopv) / *iopv * 100
+						meta.PremiumRate = &rate
+					}
+				}
+			} else {
+				tencentErr = fErr
+			}
+		} else {
+			tencentErr = parseErr
+		}
+	} else {
+		tencentErr = err
+	}
+
+	if stock.Exchange != "HK" && (meta.TotalMarketCap == nil || meta.VolumeRatio == nil || (stock.Instrument().Kind == ETFKind && meta.PremiumRate == nil)) {
+		if snap, err := d.eastmoneyStockSnapshot(ctx, stock); err == nil {
+			if meta.Turnover == nil {
+				meta.Turnover = snap.TurnoverRate
+			}
+			if meta.VolumeRatio == nil {
+				meta.VolumeRatio = snap.VolumeRatio
+			}
+			if meta.PE == nil && snap.PE != nil && *snap.PE != 0 {
+				meta.PE = snap.PE
+			}
+			if meta.PB == nil && snap.PB != nil && *snap.PB != 0 {
+				meta.PB = snap.PB
+			}
+			if meta.TotalMarketCap == nil {
+				meta.TotalMarketCap = snap.TotalMarketCap
+			}
+			if meta.FloatMarketCap == nil {
+				meta.FloatMarketCap = snap.FloatMarketCap
+			}
+		}
+	}
+	if meta.Turnover == nil && meta.VolumeRatio == nil && meta.PE == nil && meta.PB == nil && meta.TotalMarketCap == nil && meta.PremiumRate == nil && !meta.OrderBook.Valid() {
+		if tencentErr != nil {
+			return QuoteMeta{}, tencentErr
+		}
+		return QuoteMeta{}, errors.New("未获取到扩展报价指标")
+	}
+	return meta, nil
+}
+
+func (d Data) HistoryIntraday(ctx context.Context, stock Stock, date string) (HistoryIntraday, error) {
+	if canonical := SecurityByCode(stock.Code); canonical.Code != "" {
+		stock = canonical
+	}
+	if stock.Code == "" {
+		return HistoryIntraday{}, errSecurityNotFound
+	}
+	formatted := formatCompactDate(date)
+	compact := strings.ReplaceAll(formatted, "-", "")
+	if len(compact) != 8 || !numericCode(compact) {
+		return HistoryIntraday{}, errors.New("无效历史分时日期")
+	}
+	hist, tencentErr := d.tencentHistoryIntraday(ctx, stock, compact, formatted)
+	if tencentErr == nil && len(hist.Points) > 0 {
+		return hist, nil
+	}
+	emHist, emErr := d.eastmoneyHistoryIntraday(ctx, stock, compact, formatted)
+	if emErr == nil && len(emHist.Points) > 0 {
+		return emHist, nil
+	}
+	if tencentErr != nil {
+		return HistoryIntraday{}, tencentErr
+	}
+	return HistoryIntraday{}, emErr
+}
+
+func (d Data) tencentHistoryIntraday(ctx context.Context, stock Stock, compact, formatted string) (HistoryIntraday, error) {
+	endpoint := tencentHistoryMinuteURL(providerSymbol(stock), compact)
+	body, err := d.publicGetWithTimeout(ctx, detailReadTimeout, TencentSource, endpoint, "")
+	if err != nil {
+		return HistoryIntraday{}, err
+	}
+	var resp struct {
+		Code json.RawMessage `json:"code"`
+		Msg  string          `json:"msg"`
+		Data *struct {
+			PreClose json.RawMessage `json:"preClose"`
+			MinList  []string        `json:"minList"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil || resp.Data == nil {
+		return HistoryIntraday{}, errors.New("腾讯历史分时格式无效")
+	}
+	if code, ok := rawFloat(resp.Code); !ok || code != 0 {
+		return HistoryIntraday{}, errors.New("腾讯历史分时暂不可用")
+	}
+	shareFactor := 100.0
+	if stock.Exchange == "HK" {
+		shareFactor = 1.0
+	}
+	var prevVol, prevAmt float64
+	points := make([]HistoryIntradayPoint, 0, len(resp.Data.MinList))
+	for _, row := range resp.Data.MinList {
+		fields := strings.Fields(row)
+		if len(fields) < 4 {
+			continue
+		}
+		hhmm := strings.ReplaceAll(fields[0], ":", "")
+		if len(hhmm) != 4 {
+			continue
+		}
+		at, err := time.ParseInLocation("200601021504", compact+hhmm, Beijing)
+		price := priceUnits(fields[1])
+		cumVol, okV := rawFloat(json.RawMessage(fields[2]))
+		cumAmt, okA := rawFloat(json.RawMessage(fields[3]))
+		if err != nil || price <= 0 || !okV || !okA {
+			continue
+		}
+		volDelta := max(0, cumVol-prevVol) * shareFactor
+		amtDelta := max(0, cumAmt-prevAmt)
+		prevVol, prevAmt = cumVol, cumAmt
+		avg := price
+		if cumVol > 0 && cumAmt > 0 {
+			avgFloat := cumAmt / (cumVol * shareFactor)
+			priceFloat := float64(price) / PriceScale
+			if avgFloat > priceFloat*10 {
+				avgFloat /= 100
+			} else if avgFloat < priceFloat/10 {
+				avgFloat *= 100
+			}
+			if scaled := math.Round(avgFloat * PriceScale); scaled > 0 && scaled < math.MaxInt64 {
+				avg = int64(scaled)
+			}
+		}
+		points = append(points, HistoryIntradayPoint{
+			At:      at,
+			Price:   price,
+			Average: avg,
+			Volume:  volDelta,
+			Amount:  amtDelta,
+		})
+	}
+	if len(points) == 0 {
+		return HistoryIntraday{}, errors.New("该交易日暂无历史分时数据")
+	}
+	var preClose int64
+	if pc, ok := rawFloat(resp.Data.PreClose); ok && pc > 0 {
+		preClose = int64(math.Round(pc * PriceScale))
+	}
+	return HistoryIntraday{
+		Date:          formatted,
+		PreviousClose: preClose,
+		Points:        points,
+		HasAverage:    true,
+	}, nil
+}
+
+func (d Data) eastmoneyHistoryIntraday(ctx context.Context, stock Stock, compact, formatted string) (HistoryIntraday, error) {
+	secid := eastmoneySecID(stock)
+	if secid == "" {
+		return HistoryIntraday{}, errSecurityNotFound
+	}
+	params := url.Values{
+		"secid":   {secid},
+		"fields1": {"f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14"},
+		"fields2": {"f51,f52,f53,f54,f55,f56,f57,f58"},
+		"beg":     {compact},
+		"end":     {compact},
+		"iscr":    {"0"},
+	}
+	body, err := d.publicGetWithTimeout(ctx, detailReadTimeout, "东方财富", "https://push2his.eastmoney.com/api/qt/stock/trends2/get?"+params.Encode(), "https://quote.eastmoney.com/")
+	if err != nil {
+		return HistoryIntraday{}, err
+	}
+	var resp struct {
+		Data *struct {
+			PreClose json.RawMessage `json:"preClose"`
+			Trends   []string        `json:"trends"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil || resp.Data == nil {
+		return HistoryIntraday{}, errors.New("东方财富历史分时格式无效")
+	}
+	shareFactor := 100.0
+	if stock.Exchange == "HK" {
+		shareFactor = 1.0
+	}
+	points := make([]HistoryIntradayPoint, 0, len(resp.Data.Trends))
+	for _, row := range resp.Data.Trends {
+		parts := strings.Split(row, ",")
+		if len(parts) < 8 || !strings.HasPrefix(parts[0], formatted+" ") {
+			continue
+		}
+		at, err := time.ParseInLocation("2006-01-02 15:04", parts[0][:min(len(parts[0]), 16)], Beijing)
+		price := priceUnits(parts[2])
+		if err != nil || price <= 0 {
+			continue
+		}
+		vol := 0.0
+		if v := quoteNumber(parts[5]); v != nil {
+			vol = *v * shareFactor
+		}
+		amt := 0.0
+		if a := quoteNumber(parts[6]); a != nil {
+			amt = *a
+		}
+		avg := priceUnits(parts[7])
+		if avg <= 0 {
+			avg = price
+		}
+		points = append(points, HistoryIntradayPoint{
+			At:      at,
+			Price:   price,
+			Average: avg,
+			Volume:  vol,
+			Amount:  amt,
+		})
+	}
+	if len(points) == 0 {
+		return HistoryIntraday{}, errors.New("东财未返回目标交易日历史分时")
+	}
+	var preClose int64
+	if pc, ok := rawFloat(resp.Data.PreClose); ok && pc > 0 {
+		preClose = int64(math.Round(pc * PriceScale))
+	}
+	return HistoryIntraday{
+		Date:          formatted,
+		PreviousClose: preClose,
+		Points:        points,
+		HasAverage:    true,
 	}, nil
 }
 

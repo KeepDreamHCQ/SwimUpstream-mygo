@@ -6,9 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"adata/internal/market"
-	"adata/internal/portfolio"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 func TestSettingsDialogWorkflow(t *testing.T) {

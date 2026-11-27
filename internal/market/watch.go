@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"adata/internal/localfile"
+	"swimupstream/internal/localfile"
 )
 
 const (
@@ -197,7 +197,7 @@ func OpenWatch(path string) (*WatchList, error) {
 	lock, err := localfile.Lock(path)
 	if err != nil {
 		if errors.Is(err, localfile.ErrLocked) {
-			return nil, errors.New("另一个 aData 实例正在使用自选和提醒")
+			return nil, errors.New("另一个 SwimUpstream 实例正在使用自选和提醒")
 		}
 		return nil, err
 	}

@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"adata/internal/market"
-	"adata/internal/portfolio"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 func TestMarketStatesAtBothWindowSizes(t *testing.T) {

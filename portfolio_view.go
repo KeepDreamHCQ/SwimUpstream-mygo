@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"adata/internal/market"
-	"adata/internal/portfolio"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 func (a *app) portfolioToolbar(c *ui.Context, title string, actions func()) {

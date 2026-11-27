@@ -116,6 +116,60 @@ type MinuteQuote struct {
 	PreviousClose int64     `json:"previous_close,omitempty"`
 }
 
+type OrderLevel struct {
+	Price  int64   `json:"price"`
+	Volume float64 `json:"volume"` // Shares (1 lot = 100 shares on A-shares/ETFs).
+}
+
+type OrderBook struct {
+	Buy  [5]OrderLevel `json:"buy"`
+	Sell [5]OrderLevel `json:"sell"`
+	At   time.Time     `json:"at,omitempty"`
+}
+
+func (b *OrderBook) Valid() bool {
+	if b == nil {
+		return false
+	}
+	for _, lv := range b.Buy {
+		if lv.Price > 0 {
+			return true
+		}
+	}
+	for _, lv := range b.Sell {
+		if lv.Price > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+type QuoteMeta struct {
+	Turnover       *float64 `json:"turnover,omitempty"`
+	VolumeRatio    *float64 `json:"volume_ratio,omitempty"`
+	PE             *float64 `json:"pe,omitempty"`
+	PB             *float64 `json:"pb,omitempty"`
+	TotalMarketCap *float64 `json:"total_market_cap,omitempty"`
+	FloatMarketCap *float64 `json:"float_market_cap,omitempty"`
+	PremiumRate    *float64 `json:"premium_rate,omitempty"`
+	OrderBook      *OrderBook `json:"-"`
+}
+
+type HistoryIntradayPoint struct {
+	At      time.Time `json:"at"`
+	Price   int64     `json:"price"`
+	Average int64     `json:"average"`
+	Volume  float64   `json:"volume"`
+	Amount  float64   `json:"amount"`
+}
+
+type HistoryIntraday struct {
+	Date          string                 `json:"date"`
+	PreviousClose int64                  `json:"previous_close"`
+	Points        []HistoryIntradayPoint `json:"points"`
+	HasAverage    bool                   `json:"has_average"`
+}
+
 type Quote struct {
 	PreviousClose int64         `json:"previous_close"`
 	Open          int64         `json:"open"` // Opening price for the latest quote's session, or zero if unavailable.
@@ -123,6 +177,7 @@ type Quote struct {
 	Low           int64         `json:"low,omitempty"`
 	Volume        *float64      `json:"volume,omitempty"`
 	Amount        *float64      `json:"amount,omitempty"`
+	OrderBook     *OrderBook    `json:"-"`
 	Minutes       []MinuteQuote `json:"minutes"`
 	Last          MinuteQuote   `json:"-"`
 	Source        string        `json:"-"`

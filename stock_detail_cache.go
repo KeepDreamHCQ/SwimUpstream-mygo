@@ -10,17 +10,26 @@ import (
 	"strings"
 	"time"
 
-	"adata/internal/localfile"
-	"adata/internal/market"
+	"swimupstream/internal/localfile"
+	"swimupstream/internal/market"
 )
 
 const (
 	maxCachedStocks      = 64
+	maxCachedLimitPools  = 65
 	stockInfoMaxAge      = 7 * 24 * time.Hour
+	quoteMetaMaxAge      = 5 * time.Minute
 	sectorsMaxAge        = 24 * time.Hour
+	plateMaxAge          = 30 * time.Minute
 	reportMaxAge         = 24 * time.Hour
+	overviewMaxAge       = 24 * time.Hour
+	noticesMaxAge        = 15 * time.Minute
 	popularMaxAge        = 10 * time.Minute
+	hotRankMaxAge        = 15 * time.Minute
+	limitUpMaxAge        = 30 * time.Minute
+	billboardDatesMaxAge = 30 * time.Minute
 	calendarMaxAge       = 7 * 24 * time.Hour
+	thsTradeDaysMaxAge   = 12 * time.Hour
 	intradayCacheTTL     = time.Minute
 	shortSeriesCacheTTL  = 5 * time.Minute
 	longSeriesCacheTTL   = 15 * time.Minute
@@ -53,20 +62,31 @@ type cachedIntraday struct {
 }
 
 type cachedStockFile struct {
-	UpdatedAt time.Time                            `json:"updated_at"`
-	Stock     *cachedEntry[market.Stock]           `json:"stock,omitempty"`
-	DayQuote  *cachedDayQuote                      `json:"day_quote,omitempty"`
-	Intraday  *cachedEntry[cachedIntraday]         `json:"intraday,omitempty"`
-	Series    map[string]cachedEntry[[]market.Bar] `json:"series,omitempty"`
-	Sectors   *cachedEntry[[]market.Sector]        `json:"sectors,omitempty"`
-	Flows     *cachedEntry[[]market.Flow]          `json:"flows,omitempty"`
-	Billboard map[string]cachedEntry[market.Billboard] `json:"billboard,omitempty"`
-	Report    *cachedEntry[*market.Report]         `json:"report,omitempty"`
+	UpdatedAt  time.Time                                      `json:"updated_at"`
+	Stock      *cachedEntry[market.Stock]                     `json:"stock,omitempty"`
+	DayQuote   *cachedDayQuote                                `json:"day_quote,omitempty"`
+	QuoteMeta  *cachedEntry[market.QuoteMeta]                 `json:"quote_meta,omitempty"`
+	Intraday   *cachedEntry[cachedIntraday]                   `json:"intraday,omitempty"`
+	Series     map[string]cachedEntry[[]market.Bar]           `json:"series,omitempty"`
+	Sectors    *cachedEntry[[]market.Sector]                  `json:"sectors,omitempty"`
+	Plate      *cachedEntry[market.PlateAnalysis]             `json:"plate,omitempty"`
+	Flows      *cachedEntry[[]market.Flow]                    `json:"flows,omitempty"`
+	Fund       *cachedEntry[market.FundAnalysis]              `json:"fund,omitempty"`
+	Billboard  map[string]cachedEntry[market.Billboard]       `json:"billboard,omitempty"`
+	BillDates  *cachedEntry[[]market.BillboardHistoryDate]    `json:"bill_dates,omitempty"`
+	StockBill  map[string]cachedEntry[market.StockBillboard]  `json:"stock_bill,omitempty"`
+	HotRank    *cachedEntry[market.StockHotRank]              `json:"hot_rank,omitempty"`
+	LimitUps   *cachedEntry[[]market.LimitUpRecord]           `json:"limit_ups,omitempty"`
+	Report     *cachedEntry[*market.Report]                   `json:"report,omitempty"`
+	Overview   *cachedEntry[market.OverviewData]              `json:"overview,omitempty"`
+	Notices    *cachedEntry[[]market.StockNotice]             `json:"notices,omitempty"`
 }
 
 type cachedSharedFile struct {
-	Popular  *cachedEntry[[]market.PopularStock] `json:"popular,omitempty"`
-	Calendar map[int]cachedEntry[[]string]       `json:"calendar,omitempty"`
+	Popular      *cachedEntry[[]market.PopularStock]                 `json:"popular,omitempty"`
+	Calendar     map[int]cachedEntry[[]string]                       `json:"calendar,omitempty"`
+	THSTradeDays *cachedEntry[[]string]                              `json:"ths_trade_days,omitempty"`
+	LimitPools   map[string]cachedEntry[[]market.LimitUpPoolEntry]   `json:"limit_pools,omitempty"`
 }
 
 type stockDetailCache struct {
@@ -76,11 +96,11 @@ type stockDetailCache struct {
 }
 
 func (a *app) openDetailCache() {
-	dir, err := os.UserConfigDir()
+	dir, err := localfile.ConfigDir()
 	if err != nil {
 		return
 	}
-	a.openDetailCacheAt(filepath.Join(dir, "aData", "stock-details"))
+	a.openDetailCacheAt(filepath.Join(dir, "stock-details"))
 }
 
 func (a *app) openDetailCacheAt(dir string) {
@@ -102,6 +122,14 @@ func (a *app) openDetailCacheAt(dir string) {
 	for year, entry := range shared.Calendar {
 		if entry.At.IsZero() || len(entry.Value) == 0 {
 			delete(shared.Calendar, year)
+		}
+	}
+	if shared.THSTradeDays != nil && (shared.THSTradeDays.At.IsZero() || len(shared.THSTradeDays.Value) == 0) {
+		shared.THSTradeDays = nil
+	}
+	for date, entry := range shared.LimitPools {
+		if entry.At.IsZero() || len(date) != len(time.DateOnly) {
+			delete(shared.LimitPools, date)
 		}
 	}
 	a.detailCache.shared = shared
@@ -301,6 +329,67 @@ func (c *stockDetailCache) saveBillboard(code, date string, value market.Billboa
 	})
 }
 
+func (c *stockDetailCache) saveQuoteMeta(code string, meta market.QuoteMeta, at time.Time) {
+	meta.OrderBook = nil
+	c.updateStock(code, func(file *cachedStockFile) {
+		file.QuoteMeta = &cachedEntry[market.QuoteMeta]{At: at, Value: meta}
+	})
+}
+
+func (c *stockDetailCache) savePlate(code string, plate market.PlateAnalysis, at time.Time) {
+	c.updateStock(code, func(file *cachedStockFile) {
+		file.Plate = &cachedEntry[market.PlateAnalysis]{At: at, Value: plate}
+	})
+}
+
+func (c *stockDetailCache) saveFund(code string, fund market.FundAnalysis, at time.Time) {
+	c.updateStock(code, func(file *cachedStockFile) {
+		file.Fund = &cachedEntry[market.FundAnalysis]{At: at, Value: fund}
+	})
+}
+
+func (c *stockDetailCache) saveBillDates(code string, dates []market.BillboardHistoryDate, at time.Time) {
+	c.updateStock(code, func(file *cachedStockFile) {
+		file.BillDates = &cachedEntry[[]market.BillboardHistoryDate]{At: at, Value: dates}
+	})
+}
+
+func (c *stockDetailCache) saveStockBillboard(code, date string, value market.StockBillboard, at time.Time) {
+	if date == "" {
+		return
+	}
+	c.updateStock(code, func(file *cachedStockFile) {
+		if file.StockBill == nil {
+			file.StockBill = make(map[string]cachedEntry[market.StockBillboard])
+		}
+		file.StockBill[date] = cachedEntry[market.StockBillboard]{At: at, Value: value}
+	})
+}
+
+func (c *stockDetailCache) saveHotRank(code string, rank market.StockHotRank, at time.Time) {
+	c.updateStock(code, func(file *cachedStockFile) {
+		file.HotRank = &cachedEntry[market.StockHotRank]{At: at, Value: rank}
+	})
+}
+
+func (c *stockDetailCache) saveLimitUps(code string, rows []market.LimitUpRecord, at time.Time) {
+	c.updateStock(code, func(file *cachedStockFile) {
+		file.LimitUps = &cachedEntry[[]market.LimitUpRecord]{At: at, Value: rows}
+	})
+}
+
+func (c *stockDetailCache) saveOverview(code string, ov market.OverviewData, at time.Time) {
+	c.updateStock(code, func(file *cachedStockFile) {
+		file.Overview = &cachedEntry[market.OverviewData]{At: at, Value: ov}
+	})
+}
+
+func (c *stockDetailCache) saveNotices(code string, rows []market.StockNotice, at time.Time) {
+	c.updateStock(code, func(file *cachedStockFile) {
+		file.Notices = &cachedEntry[[]market.StockNotice]{At: at, Value: rows}
+	})
+}
+
 func (c *stockDetailCache) saveReport(code string, report *market.Report, at time.Time) {
 	c.updateStock(code, func(file *cachedStockFile) {
 		file.Report = &cachedEntry[*market.Report]{At: at, Value: report}
@@ -338,6 +427,60 @@ func (c *stockDetailCache) saveCalendar(year int, days []string, at time.Time) {
 		c.shared.Calendar = make(map[int]cachedEntry[[]string])
 	}
 	c.shared.Calendar[year] = cachedEntry[[]string]{At: at, Value: days}
+	c.saveShared()
+}
+
+func (c *stockDetailCache) thsTradeDays(now time.Time) ([]string, bool) {
+	if c.shared.THSTradeDays == nil || !fixedFresh(c.shared.THSTradeDays.At, now, thsTradeDaysMaxAge) {
+		return nil, false
+	}
+	return slices.Clone(c.shared.THSTradeDays.Value), true
+}
+
+func (c *stockDetailCache) saveTHSTradeDays(days []string, at time.Time) {
+	if len(days) == 0 {
+		return
+	}
+	c.shared.THSTradeDays = &cachedEntry[[]string]{At: at, Value: slices.Clone(days)}
+	c.saveShared()
+}
+
+func (c *stockDetailCache) limitPool(date string, now time.Time) ([]market.LimitUpPoolEntry, bool) {
+	entry, ok := c.shared.LimitPools[date]
+	if !ok || entry.At.IsZero() {
+		return nil, false
+	}
+	today := now.In(market.Beijing).Format(time.DateOnly)
+	if date < today {
+		if now.Sub(entry.At) < 30*24*time.Hour {
+			return slices.Clone(entry.Value), true
+		}
+		return nil, false
+	}
+	if now.Sub(entry.At) < time.Minute {
+		return slices.Clone(entry.Value), true
+	}
+	return nil, false
+}
+
+func (c *stockDetailCache) saveLimitPool(date string, rows []market.LimitUpPoolEntry, at time.Time) {
+	if len(date) != len(time.DateOnly) {
+		return
+	}
+	if c.shared.LimitPools == nil {
+		c.shared.LimitPools = make(map[string]cachedEntry[[]market.LimitUpPoolEntry])
+	}
+	c.shared.LimitPools[date] = cachedEntry[[]market.LimitUpPoolEntry]{At: at, Value: slices.Clone(rows)}
+	if len(c.shared.LimitPools) > maxCachedLimitPools {
+		dates := make([]string, 0, len(c.shared.LimitPools))
+		for d := range c.shared.LimitPools {
+			dates = append(dates, d)
+		}
+		slices.Sort(dates)
+		for _, old := range dates[:len(dates)-maxCachedLimitPools] {
+			delete(c.shared.LimitPools, old)
+		}
+	}
 	c.saveShared()
 }
 
@@ -396,6 +539,35 @@ func sanitizeCachedStock(code string, file *cachedStockFile) {
 	}
 	if file.Report != nil && file.Report.At.IsZero() {
 		file.Report = nil
+	}
+	if file.QuoteMeta != nil && file.QuoteMeta.At.IsZero() {
+		file.QuoteMeta = nil
+	}
+	if file.Plate != nil && file.Plate.At.IsZero() {
+		file.Plate = nil
+	}
+	if file.Fund != nil && file.Fund.At.IsZero() {
+		file.Fund = nil
+	}
+	if file.BillDates != nil && file.BillDates.At.IsZero() {
+		file.BillDates = nil
+	}
+	for date, item := range file.StockBill {
+		if item.At.IsZero() || len(date) != len(time.DateOnly) {
+			delete(file.StockBill, date)
+		}
+	}
+	if file.HotRank != nil && file.HotRank.At.IsZero() {
+		file.HotRank = nil
+	}
+	if file.LimitUps != nil && file.LimitUps.At.IsZero() {
+		file.LimitUps = nil
+	}
+	if file.Overview != nil && file.Overview.At.IsZero() {
+		file.Overview = nil
+	}
+	if file.Notices != nil && file.Notices.At.IsZero() {
+		file.Notices = nil
 	}
 }
 
@@ -537,9 +709,6 @@ func (a *app) hydrateStockDetail(d *stockDetail) {
 			}
 		}
 	}
-	if entry, ok := a.detailCache.popular(); ok && entry.At.After(d.popular.at) {
-		d.popular.value, d.popular.at = entry.Value, entry.At
-	}
 	file := a.detailCache.stock(code)
 	if file == nil {
 		if d.stock.Name != "" || market.ValidCurrency(d.stock.Currency) || d.stock.Listed != "" {
@@ -592,6 +761,14 @@ func (a *app) hydrateStockDetail(d *stockDetail) {
 			if entry.At.After(monthSlot.at) {
 				monthSlot.value, monthSlot.at = candleData(entry.Value), entry.At
 			}
+			if quarters := aggregateQuarterBars(entry.Value); len(quarters) > 0 {
+				quarterSlot := d.chartSlotFor(chartChoice{period: quarterChart, adjust: adj})
+				if entry.At.After(quarterSlot.at) {
+					qData := candleData(quarters)
+					qData.raw = entry.Value
+					quarterSlot.value, quarterSlot.at = qData, entry.At
+				}
+			}
 			if years := aggregateYearBars(entry.Value); len(years) > 0 {
 				yearSlot := d.chartSlotFor(chartChoice{period: yearChart, adjust: adj})
 				if entry.At.After(yearSlot.at) {
@@ -605,18 +782,120 @@ func (a *app) hydrateStockDetail(d *stockDetail) {
 	if entry, ok := file.Series[seriesKey(market.FiveMinutes, market.Unadjusted)]; ok && entry.At.After(d.minutes.at) {
 		d.minutes.value, d.minutes.at = minuteCharts(entry.Value, code), entry.At
 	}
+	if entry, ok := file.Series[seriesKey(market.OneMinute, market.Unadjusted)]; ok && entry.At.After(d.oneMinute.at) {
+		d.oneMinute.value, d.oneMinute.at = candleData(entry.Value), entry.At
+	}
+	if file.QuoteMeta != nil && file.QuoteMeta.At.After(d.quoteMeta.at) {
+		d.quoteMeta.value, d.quoteMeta.at = file.QuoteMeta.Value, file.QuoteMeta.At
+	}
 	if file.Sectors != nil && file.Sectors.At.After(d.sectors.at) {
 		d.sectors.value, d.sectors.at = slices.Clone(file.Sectors.Value), file.Sectors.At
 	}
+	if file.Plate != nil && file.Plate.At.After(d.plate.at) {
+		d.plate.value, d.plate.at = file.Plate.Value, file.Plate.At
+	} else if file.Sectors != nil && d.plate.at.IsZero() && len(file.Sectors.Value) > 0 {
+		d.plate.value, d.plate.at = legacySectorsToPlate(file.Sectors.Value), file.Sectors.At
+	}
 	if file.Flows != nil && file.Flows.At.After(d.flows.at) {
 		d.flows.value, d.flows.at = slices.Clone(file.Flows.Value), file.Flows.At
+	}
+	if file.Fund != nil && file.Fund.At.After(d.fund.at) {
+		d.fund.value, d.fund.at = file.Fund.Value, file.Fund.At
+	} else if file.Flows != nil && d.fund.at.IsZero() && len(file.Flows.Value) > 0 {
+		d.fund.value, d.fund.at = market.FundAnalysis{LegacyFlows: slices.Clone(file.Flows.Value)}, file.Flows.At
 	}
 	for date, entry := range file.Billboard {
 		if existing := d.billboard[date]; existing == nil || entry.At.After(existing.at) {
 			d.billboard[date] = &marketRead[market.Billboard]{value: entry.Value, at: entry.At}
 		}
+		if existing := d.stockBill[date]; existing == nil && len(entry.Value.Records) > 0 {
+			d.stockBill[date] = &marketRead[market.StockBillboard]{value: legacyBillboardToStock(date, entry.Value), at: entry.At}
+		}
+	}
+	if file.BillDates != nil && file.BillDates.At.After(d.billDates.at) {
+		d.billDates.value, d.billDates.at = slices.Clone(file.BillDates.Value), file.BillDates.At
+	} else if d.billDates.at.IsZero() && len(d.stockBill) > 0 {
+		var dates []market.BillboardHistoryDate
+		for date := range d.stockBill {
+			dates = append(dates, market.BillboardHistoryDate{Date: date, RangeDays: 1})
+		}
+		slices.SortFunc(dates, func(a, b market.BillboardHistoryDate) int { return strings.Compare(b.Date, a.Date) })
+		d.billDates.value, d.billDates.at = dates, time.Now()
+	}
+	for date, entry := range file.StockBill {
+		if existing := d.stockBill[date]; existing == nil || entry.At.After(existing.at) {
+			d.stockBill[date] = &marketRead[market.StockBillboard]{value: entry.Value, at: entry.At}
+		}
+	}
+	if file.HotRank != nil && file.HotRank.At.After(d.hotRank.at) {
+		d.hotRank.value, d.hotRank.at = file.HotRank.Value, file.HotRank.At
+	}
+	if file.LimitUps != nil && file.LimitUps.At.After(d.limitUps.at) {
+		d.limitUps.value, d.limitUps.at = slices.Clone(file.LimitUps.Value), file.LimitUps.At
 	}
 	if file.Report != nil && file.Report.At.After(d.report.at) {
 		d.report.value, d.report.at = file.Report.Value, file.Report.At
 	}
+	if file.Overview != nil && file.Overview.At.After(d.overview.at) {
+		d.overview.value, d.overview.at = file.Overview.Value, file.Overview.At
+	} else if file.Report != nil && d.overview.at.IsZero() && file.Report.Value != nil {
+		d.overview.value = market.OverviewData{
+			Profile:      market.CompanyProfile{ListedDate: d.stock.Listed},
+			LegacyReport: file.Report.Value,
+		}
+		d.overview.at = file.Report.At
+	}
+	if file.Notices != nil && file.Notices.At.After(d.notices.at) {
+		d.notices.value, d.notices.at = slices.Clone(file.Notices.Value), file.Notices.At
+	}
+}
+
+func legacySectorsToPlate(rows []market.Sector) market.PlateAnalysis {
+	var out market.PlateAnalysis
+	for _, s := range rows {
+		item := market.PlateItem{Name: s.Name, Code: s.Code}
+		switch s.Kind {
+		case "行业":
+			out.Industries = append(out.Industries, item)
+		case "地域":
+			out.Areas = append(out.Areas, item)
+		default:
+			out.Concepts = append(out.Concepts, item)
+		}
+	}
+	if len(out.Industries) > 0 {
+		p := out.Industries[len(out.Industries)-1]
+		out.Primary = &p
+	}
+	return out
+}
+
+func legacyBillboardToStock(date string, b market.Billboard) market.StockBillboard {
+	var r market.BillboardRange
+	r.RangeType = "1"
+	r.StartDate, r.EndDate = date, date
+	for _, rec := range b.Records {
+		if rec.Reason != "" {
+			r.Reasons = append(r.Reasons, rec.Reason)
+		}
+		if r.BuyValue == nil {
+			r.BuyValue, r.SellValue, r.NetValue = rec.Buy, rec.Sell, rec.Net
+		}
+	}
+	for i, seat := range b.Seats {
+		bs := market.BillboardSeat{
+			Name:      seat.Name,
+			ShortName: seat.Name,
+			Rank:      i + 1,
+			Buy:       seat.Buy,
+			Sell:      seat.Sell,
+			Net:       seat.Net,
+		}
+		if seat.Net != nil && *seat.Net < 0 {
+			r.SellSeats = append(r.SellSeats, bs)
+		} else {
+			r.BuySeats = append(r.BuySeats, bs)
+		}
+	}
+	return market.StockBillboard{Date: date, Ranges: []market.BillboardRange{r}}
 }

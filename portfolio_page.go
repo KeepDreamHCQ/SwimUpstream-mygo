@@ -10,9 +10,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"adata/internal/market"
-	"adata/internal/portfolio"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 type portfolioPage struct {
@@ -299,6 +299,9 @@ func mergeQuote(previous, incoming market.Quote) (market.Quote, bool) {
 		if merged.Amount == nil {
 			merged.Amount = previous.Amount
 		}
+		if !merged.OrderBook.Valid() && previous.OrderBook.Valid() {
+			merged.OrderBook = previous.OrderBook
+		}
 		if len(merged.Minutes) == 0 && len(previous.Minutes) > 0 &&
 			sameBeijingDay(at, previous.Minutes[len(previous.Minutes)-1].At) {
 			merged.Minutes = previous.Minutes
@@ -312,11 +315,22 @@ func mergeQuote(previous, incoming market.Quote) (market.Quote, bool) {
 		merged.Low != previous.Low ||
 		!equalFloatPtr(merged.Volume, previous.Volume) ||
 		!equalFloatPtr(merged.Amount, previous.Amount) ||
+		!equalOrderBook(merged.OrderBook, previous.OrderBook) ||
 		!slices.Equal(merged.Minutes, previous.Minutes) ||
 		merged.Source != previous.Source ||
 		merged.Currency != previous.Currency ||
 		(merged.MinuteError != nil) != (previous.MinuteError != nil)
 	return merged, changed
+}
+
+func equalOrderBook(a, b *market.OrderBook) bool {
+	if !a.Valid() && !b.Valid() {
+		return true
+	}
+	if !a.Valid() || !b.Valid() {
+		return false
+	}
+	return a.Buy == b.Buy && a.Sell == b.Sell && a.At.Equal(b.At)
 }
 
 func (a *app) knownQuote(instrument market.Instrument, skip *stockDetail) market.Quote {

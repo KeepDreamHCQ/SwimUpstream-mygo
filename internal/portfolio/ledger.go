@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"adata/internal/localfile"
-	"adata/internal/market"
+	"swimupstream/internal/localfile"
+	"swimupstream/internal/market"
 )
 
 type Side string
@@ -90,18 +90,18 @@ type Ledger struct {
 }
 
 func DefaultPath() (string, error) {
-	dir, err := os.UserConfigDir()
+	dir, err := localfile.ConfigDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "aData", "trades.json"), nil
+	return filepath.Join(dir, "trades.json"), nil
 }
 
 func Open(path string) (*Ledger, error) {
 	lock, err := localfile.Lock(path)
 	if err != nil {
 		if errors.Is(err, localfile.ErrLocked) {
-			return nil, errors.New("成交簿正在由另一个 aData 实例使用")
+			return nil, errors.New("成交簿正在由另一个 SwimUpstream 实例使用")
 		}
 		return nil, err
 	}

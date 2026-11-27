@@ -5,9 +5,9 @@ import (
 	"log"
 	"time"
 
-	"adata/internal/market"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/market"
 )
 
 const (
@@ -76,6 +76,8 @@ func (a *app) refreshMainWindow() {
 	}
 	if detail != nil {
 		a.refreshStockRealtime(detail, true)
+	} else if a.tab == marketTab && a.market.mode == marketPopular {
+		a.loadPopular(false)
 	}
 }
 
@@ -112,7 +114,7 @@ func main() {
 			bg = portfolioBase
 		}
 		a.window = mygo.NewWindow(mygo.WindowOptions{
-			Title: "aData · 沪深港行情", Width: windowWidth, Height: windowHeight,
+			Title: "SwimUpstream · 沪深港行情", Width: windowWidth, Height: windowHeight,
 			MinWidth: minWindowWidth, MinHeight: minWindowHeight,
 			TitleBarStyle: mygo.TitleBarHiddenInset, BackgroundColor: bg,
 			Content: ui.View(a.view),

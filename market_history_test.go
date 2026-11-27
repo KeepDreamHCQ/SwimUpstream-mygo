@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"testing"
 
-	"adata/internal/market"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/market"
 )
 
 func TestMarketSearchHistory(t *testing.T) {
@@ -16,7 +16,7 @@ func TestMarketSearchHistory(t *testing.T) {
 		{Code: "601288", Name: "农业银行", Exchange: "SH"},
 		{Code: "601398", Name: "工商银行", Exchange: "SH"},
 	}
-	path := filepath.Join(t.TempDir(), "aData", "search-history.json")
+	path := filepath.Join(t.TempDir(), "SwimUpstream", "search-history.json")
 	if err := a.market.history.load(path); err != nil {
 		t.Fatal(err)
 	}

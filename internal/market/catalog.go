@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"swimupstream/internal/localfile"
 )
 
 type stockCatalogCache struct {
@@ -15,11 +17,11 @@ type stockCatalogCache struct {
 }
 
 func stockCatalogPath() (string, error) {
-	dir, err := os.UserConfigDir()
+	dir, err := localfile.ConfigDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "aData", "stock-catalog.json"), nil
+	return filepath.Join(dir, "stock-catalog.json"), nil
 }
 
 // LocalStocks serves search using the bundled list and the last successful online update.

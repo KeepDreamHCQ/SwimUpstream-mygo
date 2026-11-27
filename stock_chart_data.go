@@ -6,7 +6,7 @@ import (
 	"math"
 	"time"
 
-	"adata/internal/market"
+	"swimupstream/internal/market"
 )
 
 const (
@@ -15,15 +15,17 @@ const (
 	dayChart
 	weekChart
 	monthChart
+	quarterChart
 	yearChart
 	twoHourChart
 	hourChart
 	halfHourChart
 	quarterHourChart
 	fiveMinuteChart
+	oneMinuteChart
 )
 
-var chartPeriods = [...]string{"分时", "五日", "日 K", "周 K", "月 K", "年 K", "120 分", "60 分", "30 分", "15 分", "5 分"}
+var chartPeriods = [...]string{"分时", "五日", "日 K", "周 K", "月 K", "季 K", "年 K", "120 分", "60 分", "30 分", "15 分", "5 分", "1 分"}
 var averages = [...]int{5, 10, 30, 60}
 
 const defaultCandleCount = 240
@@ -149,11 +151,18 @@ func chartSeriesPeriod(period int) (market.Period, bool) {
 		return market.Day, true
 	case weekChart:
 		return market.Week, true
-	case monthChart, yearChart:
+	case monthChart, quarterChart, yearChart:
 		return market.Month, true
 	default:
 		return 0, false
 	}
+}
+
+func aggregateQuarterBars(bars []market.Bar) []market.Bar {
+	return aggregateBars(bars, func(at time.Time) (int, bool) {
+		at = at.In(market.Beijing)
+		return at.Year()*4 + (int(at.Month())-1)/3, true
+	})
 }
 
 func aggregateYearBars(bars []market.Bar) []market.Bar {
@@ -172,7 +181,7 @@ func (a *app) loadChart(ctx context.Context, code string, choice chartChoice, no
 		start = now.AddDate(-2, 0, 0)
 	case weekChart:
 		start = now.AddDate(-6, 0, 0)
-	case monthChart, yearChart:
+	case monthChart, quarterChart, yearChart:
 		start = time.Date(1990, 1, 1, 0, 0, 0, 0, market.Beijing)
 	}
 	bars, err := a.data.Series(ctx, code, period, choice.adjust, start, now)
@@ -180,7 +189,9 @@ func (a *app) loadChart(ctx context.Context, code string, choice chartChoice, no
 		return chartData{}, err
 	}
 	raw := bars
-	if choice.period == yearChart {
+	if choice.period == quarterChart {
+		bars = aggregateQuarterBars(bars)
+	} else if choice.period == yearChart {
 		bars = aggregateYearBars(bars)
 	}
 	if len(bars) == 0 {
@@ -192,7 +203,7 @@ func (a *app) loadChart(ctx context.Context, code string, choice chartChoice, no
 }
 
 func usesMinuteBars(period int) bool {
-	return period == fiveDayChart || period >= twoHourChart
+	return period == fiveDayChart || (period >= twoHourChart && period <= fiveMinuteChart)
 }
 
 func (a *app) loadMinuteCharts(ctx context.Context, code string, now time.Time) ([len(chartPeriods)]chartData, error) {

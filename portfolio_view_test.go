@@ -9,9 +9,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"adata/internal/market"
-	"adata/internal/portfolio"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 func TestPortfolioWindowWorkflow(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"adata/internal/market"
 	"github.com/egoist/mygo"
+	"swimupstream/internal/market"
 )
 
 const listQuoteInterval = 5 * time.Second

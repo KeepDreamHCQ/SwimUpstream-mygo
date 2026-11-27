@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"adata/internal/market"
-	"adata/internal/portfolio"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 func TestStockSearchOpensDetailAndRestoresResults(t *testing.T) {
@@ -1313,9 +1313,10 @@ func TestStockDetailPersistenceAndRealtimeQuoteAtBothWindowSizes(t *testing.T) {
 			if !view.HasText("日涨幅偏离值达7%") || !view.HasText("机构专用") {
 				t.Fatalf("persisted billboard missing: %q", view.Texts())
 			}
-			click("热度排名")
-			if !view.HasText("农业银行第 3 名") || !view.HasText("98.5万") {
-				t.Fatalf("persisted popularity missing: %q", view.Texts())
+			for _, tabName := range []string{"热度排名", "涨停分析"} {
+				if _, ok := view.AccessByRole(ui.RoleTab, tabName); !ok {
+					t.Fatalf("missing detail tab %q: %q", tabName, view.Texts())
+				}
 			}
 			click("概览")
 			for _, want := range []string{"2010-07-15", "报告期 2026-09-30", "0.72元", "10.45%"} {
@@ -1324,8 +1325,18 @@ func TestStockDetailPersistenceAndRealtimeQuoteAtBothWindowSizes(t *testing.T) {
 				}
 			}
 
-			// Verify HK stock opened by bare code immediately restores currency, name, enabled actions, and HK report.
+			// Verify persisted popularity ranking opens from market home without network.
 			restarted.tab = marketTab
+			view.Frame()
+			click("热度排名")
+			for _, want := range []string{"同花顺热股 · 共 1 只", "农业银行", "+1.28%", "98.5万"} {
+				if !view.HasText(want) {
+					t.Fatalf("persisted popularity missing %q: %q", want, view.Texts())
+				}
+			}
+			click("返回首页")
+
+			// Verify HK stock opened by bare code immediately restores currency, name, enabled actions, and HK report.
 			restarted.market.query = "00700"
 			restarted.searchStocks()
 			view.Frame()
@@ -1449,5 +1460,498 @@ func TestStockDetailCacheFreshnessAndPruning(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, fmt.Sprintf("60%04d.json", maxCachedStocks+4))); err != nil {
 		t.Fatalf("newest stock cache file missing: %v", err)
+	}
+}
+
+func TestMarketPopularPageAtBothWindowSizes(t *testing.T) {
+	now := time.Date(2026, 11, 27, 10, 30, 0, 0, market.Beijing)
+	chgUp, chgDown := 5.23, -1.45
+	rows := []market.PopularStock{
+		{Rank: 1, Code: "601288", Name: "农业银行", Change: &chgUp, Heat: "120.5万"},
+		{Rank: 2, Code: "000001", Name: "平安银行", Change: &chgDown, Heat: "88.2万"},
+	}
+
+	a := &app{ctx: t.Context()}
+	a.market.catalog.value = []market.Stock{
+		{Code: "601288", Name: "农业银行", Exchange: "SH", Listed: "2010-07-15"},
+		{Code: "000001", Name: "平安银行", Exchange: "SZ", Listed: "1991-04-03"},
+	}
+	view := ui.NewTester(a.view, windowWidth, windowHeight)
+	inBounds := func(role ui.Role, label string, w, h int) bool {
+		t.Helper()
+		node, ok := view.AccessByRole(role, label)
+		if !ok || node.Offscreen || node.Bounds.H < controlHeight ||
+			node.Bounds.X < 0 || node.Bounds.X+node.Bounds.W > float32(w) ||
+			node.Bounds.Y < 0 || node.Bounds.Y+node.Bounds.H > float32(h) {
+			t.Fatalf("%s out of bounds at %dx%d: ok=%v node=%+v", label, w, h, ok, node)
+		}
+		return node.Disabled
+	}
+
+	// Home market landing exposes the 热度排名 button cleanly at both window sizes.
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		view.SetSize(size[0], size[1])
+		if inBounds(ui.RoleButton, "热度排名", size[0], size[1]) {
+			t.Fatalf("热度排名 button disabled at %dx%d", size[0], size[1])
+		}
+	}
+
+	// Click enters the standalone 热度排名 page (empty state when no data yet).
+	if err := view.Click("热度排名"); err != nil {
+		t.Fatal(err)
+	}
+	if a.market.mode != marketPopular || !view.HasText("热度排名") || !view.HasText("暂无热度排名数据") {
+		t.Fatalf("expected empty popular page, mode=%v texts=%q", a.market.mode, view.Texts())
+	}
+
+	// Loading state disables Refresh and shows loading status.
+	pending, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a.market.popular.pending = pending
+	view.Frame()
+	if refresh, ok := view.AccessByRole(ui.RoleButton, "刷新"); !ok || !refresh.Disabled {
+		t.Fatalf("refresh should be disabled while loading: ok=%v node=%+v", ok, refresh)
+	}
+	if !view.HasText("正在加载热度排名…") {
+		t.Fatalf("missing loading state text: %q", view.Texts())
+	}
+
+	// Error state with no cached rows shows error and retry button.
+	a.market.popular.pending = nil
+	a.market.popular.err = errors.New("网络超时")
+	view.Frame()
+	if !view.HasText("热度排名加载失败 · 网络超时") || !view.HasText("暂无热度排名数据") {
+		t.Fatalf("missing error state feedback: %q", view.Texts())
+	}
+	if retry, ok := view.AccessByRole(ui.RoleButton, "重试热度排名"); !ok || retry.Disabled {
+		t.Fatalf("retry button unavailable on error: ok=%v node=%+v", ok, retry)
+	}
+
+	// Populated state renders cleanly at both default and minimum window sizes.
+	a.market.popular = marketRead[[]market.PopularStock]{value: rows, at: now}
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		view.SetSize(size[0], size[1])
+		inBounds(ui.RoleButton, "返回首页", size[0], size[1])
+		if inBounds(ui.RoleButton, "刷新", size[0], size[1]) {
+			t.Fatalf("refresh button disabled in populated state at %dx%d", size[0], size[1])
+		}
+		inBounds(ui.RoleTable, "同花顺热股百强", size[0], size[1])
+		for _, want := range []string{"同花顺热股 · 共 2 只 · 11-27 10:30 获取（北京时间）", "农业银行", "601288", "+5.23%", "120.5万", "平安银行", "-1.45%", "88.2万"} {
+			if !view.HasText(want) {
+				t.Fatalf("missing %q at %dx%d: %q", want, size[0], size[1], view.Texts())
+			}
+		}
+	}
+
+	// Refresh error keeps cached rows visible alongside retry recovery.
+	a.market.popular.err = errors.New("暂时不可用")
+	view.Frame()
+	if !view.HasText("热度排名加载失败 · 暂时不可用") || !view.HasText("农业银行") || !view.HasText("上次成功读取 2026-11-27 10:30 北京时间") {
+		t.Fatalf("refresh error should keep cached data and show recovery: %q", view.Texts())
+	}
+	a.market.popular.err = nil
+	view.SetSize(windowWidth, windowHeight)
+
+	// Clicking a row opens stock detail with per-stock 热度排名 tab, and 返回 restores the popular page with table focus.
+	if err := view.Click("农业银行"); err != nil {
+		t.Fatal(err)
+	}
+	if a.market.detail == nil || a.market.detail.stock.Code != "601288" {
+		t.Fatalf("clicking popular row did not open stock detail: %+v", a.market.detail)
+	}
+	if _, ok := view.AccessByRole(ui.RoleTab, "热度排名"); !ok {
+		t.Fatalf("stock detail should contain per-stock 热度排名 tab: %q", view.Texts())
+	}
+	if err := view.Click("返回"); err != nil {
+		t.Fatal(err)
+	}
+	if a.market.detail != nil || a.market.mode != marketPopular || !view.Focused("同花顺热股百强") {
+		t.Fatalf("returning from stock detail lost popular page or focus: detail=%v mode=%v", a.market.detail, a.market.mode)
+	}
+
+	// Returning home restores landing view and focuses the search input.
+	if err := view.Click("返回首页"); err != nil {
+		t.Fatal(err)
+	}
+	if a.market.mode != marketLanding || !view.HasText("沪深港行情") || !view.Focused("股票代码或简称") {
+		t.Fatalf("returning home from popular page failed: mode=%v texts=%q", a.market.mode, view.Texts())
+	}
+}
+
+func floatPtr(v float64) *float64 { return &v }
+func intPtr(v int) *int           { return &v }
+
+func TestStockDetailSevenSectionsAndOverlaysAtBothWindowSizes(t *testing.T) {
+	now := time.Date(2026, 11, 26, 14, 30, 0, 0, market.Beijing)
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a := stockDetailFixture(t)
+			d := a.market.detail
+			w, h := float32(size[0]), float32(size[1])
+
+			// Populate quote meta, 5-level order book, 1m bars, quarter bars, and all 6 analysis tabs.
+			d.quote.value.OrderBook = &market.OrderBook{
+				At:   now,
+				Buy:  [5]market.OrderLevel{{Price: 78_700, Volume: 120_000}, {Price: 78_600, Volume: 80_000}},
+				Sell: [5]market.OrderLevel{{Price: 78_800, Volume: 90_000}, {Price: 78_900, Volume: 60_000}},
+			}
+			d.quoteMeta = marketRead[market.QuoteMeta]{
+				at: now,
+				value: market.QuoteMeta{
+					VolumeRatio:    floatPtr(1.35),
+					PE:             floatPtr(6.42),
+					PB:             floatPtr(0.78),
+					TotalMarketCap: floatPtr(2.6e12),
+				},
+			}
+			d.oneMinute = marketRead[chartData]{
+				at: now,
+				value: candleData([]market.Bar{
+					{At: now.Add(-time.Minute), Open: 7.85, High: 7.88, Low: 7.84, Close: 7.87, Volume: floatPtr(50000)},
+					{At: now, Open: 7.87, High: 7.90, Low: 7.86, Close: 7.88, Volume: floatPtr(60000)},
+				}),
+			}
+			d.plate = marketRead[market.PlateAnalysis]{
+				at: now,
+				value: market.PlateAnalysis{
+					Primary: &market.PlateItem{Name: "银行", Code: "BK0475.BK", Change: floatPtr(1.85), UpCount: intPtr(38), DownCount: intPtr(4)},
+					Industries: []market.PlateItem{
+						{Name: "金融", Code: "BK0001.BK", Change: floatPtr(1.2), Level: 1},
+						{Name: "银行", Code: "BK0475.BK", Change: floatPtr(1.85), UpCount: intPtr(38), DownCount: intPtr(4), Level: 2},
+					},
+					Concepts: []market.PlateItem{
+						{Name: "高股息", Code: "BK0500.BK", Change: floatPtr(2.15), UpCount: intPtr(45), DownCount: intPtr(12), Tag: "核心5"},
+						{Name: "中字头", Code: "BK0501.BK", Change: floatPtr(-0.65), UpCount: intPtr(10), DownCount: intPtr(22)},
+					},
+					Areas: []market.PlateItem{{Name: "北京板块", Code: "BK0600.BK", Change: floatPtr(0.55)}},
+				},
+			}
+			d.fund = marketRead[market.FundAnalysis]{
+				at: now,
+				value: market.FundAnalysis{
+					Today: &market.FundToday{
+						MainNetIn: floatPtr(1.25e8), MainIn: floatPtr(4.5e8), MainInRate: floatPtr(32.5),
+						MainOut: floatPtr(3.25e8), MainOutRate: floatPtr(23.5),
+						RetailIn: floatPtr(2.0e8), RetailInRate: floatPtr(14.5),
+						RetailOut: floatPtr(2.1e8), RetailOutRate: floatPtr(15.2),
+						MarketRank: "12/5100", FloatShare: "0.18%",
+					},
+					Net3D: floatPtr(2.1e8), Net5D: floatPtr(3.2e8), Net10D: floatPtr(5.1e8), Net20D: floatPtr(8.4e8),
+					StreakDays: 3,
+					Intraday: []market.FundIntradayPoint{
+						{Time: "09:31", MainNetInflow: 1.5e7, Price: floatPtr(7.85), ChangePercent: 0.25},
+						{Time: "10:00", MainNetInflow: 1.25e8, Price: floatPtr(7.88), ChangePercent: 0.64},
+					},
+					Daily: []market.FundDailyPoint{
+						{Date: "2026-11-25", MainNetIn: 8.5e7, Price: floatPtr(7.83)},
+						{Date: "2026-11-26", MainNetIn: 1.25e8, Price: floatPtr(7.88)},
+					},
+					Margin: []market.MarginPoint{
+						{Date: "2026-11-25", FinancingBalance: floatPtr(9.5e9), FinancingNetBuy: floatPtr(4.2e7), ShortBalance: floatPtr(8.1e7)},
+						{Date: "2026-11-26", FinancingBalance: floatPtr(9.6e9), FinancingNetBuy: floatPtr(6.8e7), ShortBalance: floatPtr(7.9e7)},
+					},
+				},
+			}
+			d.billDates = marketRead[[]market.BillboardHistoryDate]{
+				at: now,
+				value: []market.BillboardHistoryDate{
+					{Date: "2026-11-26", RangeDays: 1},
+					{Date: "2026-11-20", RangeDays: 3},
+				},
+			}
+			d.billDate = "2026-11-26"
+			d.stockBill["2026-11-26"] = &marketRead[market.StockBillboard]{
+				at: now,
+				value: market.StockBillboard{
+					Date:     "2026-11-26",
+					Concepts: []string{"高股息"},
+					Ranges: []market.BillboardRange{
+						{
+							RangeType: "1", StartDate: "2026-11-26", EndDate: "2026-11-26",
+							Reasons:          []string{"日涨幅偏离值达7%"},
+							NetValue:         floatPtr(9.5e7),
+							BuyValue:         floatPtr(1.8e8),
+							SellValue:        floatPtr(8.5e7),
+							OrgNetValue:      floatPtr(6.2e7),
+							HotMoneyNetValue: floatPtr(3.3e7),
+							BuySeats: []market.BillboardSeat{
+								{OrgID: "1001", Name: "国泰君安上海江苏路", ShortName: "江苏路", Rank: 1, Buy: floatPtr(8.2e7), Sell: floatPtr(1.0e6), Net: floatPtr(8.1e7), HotMoney: []string{"章盟主"}},
+							},
+							SellSeats: []market.BillboardSeat{
+								{OrgID: "1002", Name: "机构专用", ShortName: "机构专用", Rank: 1, Buy: floatPtr(0), Sell: floatPtr(4.5e7), Net: floatPtr(-4.5e7)},
+							},
+						},
+						{RangeType: "3", StartDate: "2026-11-24", EndDate: "2026-11-26", NetValue: floatPtr(1.5e8)},
+					},
+				},
+			}
+			d.hotRank = marketRead[market.StockHotRank]{
+				at: now,
+				value: market.StockHotRank{
+					Source:  "eastmoney",
+					Current: &market.HotRankCurrent{Rank: 18, RankChange: intPtr(7), CalcTime: "2026-11-26 15:00"},
+					History: []market.HotRankPoint{{Date: "2026-11-25", Rank: 25}, {Date: "2026-11-26", Rank: 18}},
+				},
+			}
+			d.limitUps = marketRead[[]market.LimitUpRecord]{
+				at: now,
+				value: []market.LimitUpRecord{
+					{
+						Date: "2026-11-26", Boards: 2, BoardsText: "3天2板", Reason: "高股息+央企改革",
+						FirstLimitTime: "09:42:10", LastLimitTime: "10:15:00", LimitType: "换手板",
+						SealMoney: floatPtr(2.4e8), Price: floatPtr(7.88), ChangePercent: floatPtr(10.0),
+						TurnoverRate: floatPtr(2.15), MarketValue: floatPtr(2.5e12),
+					},
+				},
+			}
+			d.overview = marketRead[market.OverviewData]{
+				at: now,
+				value: market.OverviewData{
+					CoreMetrics: []market.OverviewMetric{{Label: "每股收益", Value: "0.72", Sub: "2026三季报"}, {Label: "市盈率(TTM)", Value: "6.42"}},
+					Profile:     market.CompanyProfile{FullName: "中国农业银行股份有限公司", ListedDate: "2010-07-15", Industry: "银行", Region: "北京", Business: "商业银行业务"},
+					RevenuePeriods: []market.RevenuePeriod{{
+						Date: "2026中报",
+						Groups: []market.RevenueGroup{{Type: "product", Label: "分产品", Items: []market.RevenueShare{{Name: "公司金融", Income: "1800亿", Percent: 52.4}}}},
+					}},
+					IndustryName: "银行",
+					IndustryCompare: []market.IndustryCompareItem{{Label: "市盈率", Company: "6.42", Average: "6.90", Min: "4.50", Max: "12.00", CompanyVal: floatPtr(6.42), AverageVal: floatPtr(6.90), MinVal: floatPtr(4.50), MaxVal: floatPtr(12.00)}},
+					Dividends:    []market.DividendItem{{Year: "2025", Date: "2026-06-18", Content: "10派2.41元"}},
+					Executives:   []market.ExecutiveItem{{Name: "谷澍", Role: "董事长"}},
+					FinancePeriods: []market.FinancePeriod{
+						{EndDate: 20260930, Label: "2026三季报", Revenue: floatPtr(5.4e11), RevenueGrowth: floatPtr(3.2), Profit: floatPtr(2.1e11), ProfitGrowth: floatPtr(4.5), ROE: floatPtr(10.45), NetMargin: floatPtr(38.5)},
+					},
+					ProfitRatios:   []market.OverviewMetric{{Label: "净资产收益率", Value: "10.45%"}},
+					SolvencyRatios: []market.OverviewMetric{{Label: "流动比率", Value: "1.35"}},
+					HolderCounts:   []market.ShareholderCountPoint{{Date: "2026-09-30", CountText: "32.5万", Count: floatPtr(325000), AvgCapText: "800万", AvgCapValue: floatPtr(800)}},
+					HolderGroups:   []market.ShareholderGroup{{Key: "top", Label: "十大股东", Date: "2026-09-30", Items: []market.ShareholderItem{{Name: "中央汇金", Shares: "1400亿股", Percent: 40.03}}}},
+					IndustryTags:   []market.PlateItem{{Name: "银行", Level: 2}},
+					ConceptGroups:  []market.ConceptGroup{{Label: "核心", Items: []string{"高股息"}}},
+					Areas:          []string{"北京板块"},
+				},
+			}
+			d.notices = marketRead[[]market.StockNotice]{
+				at:    now,
+				value: []market.StockNotice{{ArtCode: "AN1", Date: "2026-11-26", Title: "2026年度利润分配公告", Category: "分红派息", URL: "https://data.eastmoney.com/notices/detail/601288/AN1.html"}},
+			}
+
+			view := ui.NewTester(a.view, size[0], size[1])
+			// 1. Header valuation metrics & 7 tabs visible
+			for _, want := range []string{"1.35", "6.42", "0.78", "2.60万亿元"} {
+				if !view.HasText(want) {
+					t.Fatalf("missing quote meta %q: %q", want, view.Texts())
+				}
+			}
+			for _, tabName := range stockSections {
+				if _, ok := view.AccessByRole(ui.RoleTab, tabName); !ok {
+					t.Fatalf("missing A-share tab %q: %q", tabName, view.Texts())
+				}
+			}
+
+			// 2. Intraday 5-level order book toggle + 1m period + history replay modal
+			view.Scroll(w/2, h-30, 0, 850)
+			if err := view.Click("分时"); err != nil {
+				t.Fatal(err)
+			}
+			view.Scroll(w/2, h-30, 0, -500)
+			if !view.HasText("五档") || !view.HasText("7.87") || !view.HasText("7.88") {
+				t.Fatalf("missing 5-level order book in intraday view: %q", view.Texts())
+			}
+			if err := view.Click("收起五档"); err != nil {
+				t.Fatal(err)
+			}
+			if !d.orderBookCollapsed {
+				t.Fatal("order book did not collapse")
+			}
+			view.Scroll(w/2, h-30, 0, 850)
+			if err := view.Click("1 分"); err != nil {
+				t.Fatal(err)
+			}
+			view.Scroll(w/2, h-30, 0, -400)
+			if _, ok := view.AccessByRole(ui.RoleImage, "1 分图"); !ok {
+				t.Fatalf("1-minute chart missing: %q", view.Texts())
+			}
+			// History replay dialog
+			d.replay = marketRead[market.HistoryIntraday]{
+				at: now,
+				value: market.HistoryIntraday{
+					Date: "2026-11-24", PreviousClose: 78_000, HasAverage: true,
+					Points: []market.HistoryIntradayPoint{
+						{At: time.Date(2026, 11, 24, 9, 31, 0, 0, market.Beijing), Price: 78_200, Average: 78_200, Volume: 10000, Amount: 78200},
+						{At: time.Date(2026, 11, 24, 15, 0, 0, 0, market.Beijing), Price: 78_800, Average: 78_500, Volume: 15000, Amount: 118200},
+					},
+				},
+			}
+			d.replayDate, d.replayOpen = "2026-11-24", true
+			view.Frame()
+			if _, ok := view.AccessByRole(ui.RoleImage, "历史分时图 2026-11-24"); !ok {
+				t.Fatalf("history replay modal chart missing: %q", view.Texts())
+			}
+			if err := view.Click("关闭"); err != nil || d.replayOpen {
+				t.Fatalf("closing history replay failed: err=%v open=%v", err, d.replayOpen)
+			}
+
+			// 3. Sector tab & board members dialog
+			view.Scroll(w/2, h-30, 0, -900)
+			if err := view.Click("板块分析"); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"+1.85%", "高股息", "北京板块"} {
+				if !view.HasText(want) {
+					t.Fatalf("sector view missing %q: %q", want, view.Texts())
+				}
+			}
+			d.boardName, d.boardCode, d.boardOpen = "银行", "BK0475.BK", true
+			d.boardMembers = marketRead[[]market.BoardMember]{
+				at:    now,
+				value: []market.BoardMember{{Code: "000001", Exchange: "SZ", Name: "平安银行", Price: floatPtr(11.5), ChangePercent: floatPtr(2.1)}},
+			}
+			view.Frame()
+			if !view.HasText("银行 · 成分股") || !view.HasText("平安银行") {
+				t.Fatalf("board members modal missing content: %q", view.Texts())
+			}
+			if err := view.Click("关闭"); err != nil || d.boardOpen {
+				t.Fatalf("closing board modal failed: err=%v open=%v", err, d.boardOpen)
+			}
+
+			// 4. Fund tab
+			if err := view.Click("资金分析"); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"市场排名 12/5100", "连续 3 日净流入", "主力散户博弈", "融资融券"} {
+				if !view.HasText(want) {
+					t.Fatalf("fund view missing %q: %q", want, view.Texts())
+				}
+			}
+
+			// 5. Billboard tab & seat modal
+			view.Scroll(w/2, h-30, 0, -900)
+			if err := view.Click("龙虎榜"); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"第 1 / 2 次", "日涨幅偏离值达7%", "江苏路", "章盟主"} {
+				if !view.HasText(want) {
+					t.Fatalf("billboard view missing %q: %q", want, view.Texts())
+				}
+			}
+			d.seatOrgID, d.seatName, d.seatPage, d.seatOpen = "1001", "国泰君安上海江苏路", 1, true
+			d.seatDetail = marketRead[market.SeatDetail]{
+				at:    now,
+				value: market.SeatDetail{OrgID: "1001", Name: "国泰君安上海江苏路", DeptCount: intPtr(42), Trades: []market.SeatTrade{{Code: "601288", Exchange: "SH", Name: "农业银行", TradeDate: "2026-11-26", ChangePct: floatPtr(10.0), NetBuy: floatPtr(8.1e7)}}},
+			}
+			view.Frame()
+			if !view.HasText("42 次") || !view.HasText("农业银行 601288") {
+				t.Fatalf("seat modal missing content: %q", view.Texts())
+			}
+			if err := view.Click("关闭"); err != nil || d.seatOpen {
+				t.Fatalf("closing seat modal failed: err=%v open=%v", err, d.seatOpen)
+			}
+
+			// 6. Hot rank tab (per-stock)
+			view.Scroll(w/2, h-30, 0, -900)
+			if err := view.Click("热度排名"); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"当前第 18 名", "↑ 上升 7", "近 30 天", "人气排名走势"} {
+				if !view.HasText(want) {
+					t.Fatalf("hot rank view missing %q: %q", want, view.Texts())
+				}
+			}
+			if _, ok := view.AccessByRole(ui.RoleImage, "当前股票人气排名走势图"); !ok {
+				t.Fatalf("hot rank chart missing: %q", view.Texts())
+			}
+
+			// 7. Limit-up tab
+			view.Scroll(w/2, h-30, 0, -900)
+			if err := view.Click("涨停分析"); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"3天2板", "高股息+央企改革", "首封 09:42:10", "查看更多交易日"} {
+				if !view.HasText(want) {
+					t.Fatalf("limit-up view missing %q: %q", want, view.Texts())
+				}
+			}
+
+			// 8. Overview 5 sub-tabs
+			view.Scroll(w/2, h-30, 0, -900)
+			if err := view.Click("概览"); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"中国农业银行股份有限公司", "公司金融", "10派2.41元", "谷澍"} {
+				if !view.HasText(want) {
+					t.Fatalf("overview basic missing %q: %q", want, view.Texts())
+				}
+			}
+			if err := view.Click("财务分析"); err != nil || !view.HasText("2026三季报") || !view.HasText("偿债与运营能力") {
+				t.Fatalf("overview finance failed: err=%v texts=%q", err, view.Texts())
+			}
+			if err := view.Click("股本股东"); err != nil || !view.HasText("中央汇金") || !view.HasText("32.5万") {
+				t.Fatalf("overview holders failed: err=%v texts=%q", err, view.Texts())
+			}
+			if err := view.Click("题材概念"); err != nil || !view.HasText("北京板块") {
+				t.Fatalf("overview concepts failed: err=%v texts=%q", err, view.Texts())
+			}
+			if err := view.Click("公司公告"); err != nil || !view.HasText("2026年度利润分配公告") {
+				t.Fatalf("overview notices failed: err=%v texts=%q", err, view.Texts())
+			}
+
+			// 9. Verify ETF hides A-share company tabs and shows 溢价率
+			a.openStock(&a.market.stockBrowser, market.Stock{Code: "510300", Name: "沪深300ETF", Exchange: "SH"})
+			a.market.detail.quoteMeta = marketRead[market.QuoteMeta]{at: now, value: market.QuoteMeta{PremiumRate: floatPtr(0.12)}}
+			view.Frame()
+			if !view.HasText("溢价率") || !view.HasText("+0.12%") {
+				t.Fatalf("ETF premium rate missing: %q", view.Texts())
+			}
+			if _, ok := view.AccessByRole(ui.RoleTab, "涨停分析"); ok {
+				t.Fatalf("ETF should hide 涨停分析 tab: %q", view.Texts())
+			}
+
+			// 10. Verify HK shows 行情走势 / 资金分析 / 概览 only
+			a.openStock(&a.market.stockBrowser, market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"})
+			view.Frame()
+			for _, tabName := range []string{"行情走势", "资金分析", "概览"} {
+				if _, ok := view.AccessByRole(ui.RoleTab, tabName); !ok {
+					t.Fatalf("HK missing tab %q: %q", tabName, view.Texts())
+				}
+			}
+			if _, ok := view.AccessByRole(ui.RoleTab, "龙虎榜"); ok {
+				t.Fatalf("HK should hide 龙虎榜 tab: %q", view.Texts())
+			}
+		})
+	}
+
+	// Verify disk persistence round-trip for new detail cache fields and shared limit-up pools.
+	cacheDir := t.TempDir()
+	writer := &app{ctx: t.Context()}
+	writer.openDetailCacheAt(cacheDir)
+	writer.detailCache.saveQuoteMeta("601288", market.QuoteMeta{PE: floatPtr(6.42), TotalMarketCap: floatPtr(2.6e12)}, now)
+	writer.detailCache.savePlate("601288", market.PlateAnalysis{Primary: &market.PlateItem{Name: "银行", Code: "BK0475.BK", Change: floatPtr(1.85)}}, now)
+	writer.detailCache.saveFund("601288", market.FundAnalysis{Today: &market.FundToday{MainNetIn: floatPtr(1.25e8), MarketRank: "12/5100"}}, now)
+	writer.detailCache.saveBillDates("601288", []market.BillboardHistoryDate{{Date: "2026-11-26", RangeDays: 1}}, now)
+	writer.detailCache.saveStockBillboard("601288", "2026-11-26", market.StockBillboard{Date: "2026-11-26", Ranges: []market.BillboardRange{{RangeType: "1", NetValue: floatPtr(9.5e7)}}}, now)
+	writer.detailCache.saveHotRank("601288", market.StockHotRank{Source: "eastmoney", Current: &market.HotRankCurrent{Rank: 18}}, now)
+	writer.detailCache.saveLimitUps("601288", []market.LimitUpRecord{{Date: "2026-11-26", Boards: 2, BoardsText: "3天2板"}}, now)
+	writer.detailCache.saveOverview("601288", market.OverviewData{Profile: market.CompanyProfile{FullName: "中国农业银行股份有限公司"}}, now)
+	writer.detailCache.saveNotices("601288", []market.StockNotice{{ArtCode: "AN1", Date: "2026-11-26", Title: "2026年度利润分配公告"}}, now)
+	writer.detailCache.saveTHSTradeDays([]string{"2026-11-25", "2026-11-26"}, now)
+	writer.detailCache.saveLimitPool("2026-11-25", []market.LimitUpPoolEntry{{Code: "601288", LimitUpRecord: market.LimitUpRecord{Date: "2026-11-25", Boards: 1}}}, now)
+
+	reader := &app{ctx: t.Context()}
+	reader.openDetailCacheAt(cacheDir)
+	d := newStockDetail(market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"})
+	reader.hydrateStockDetail(d)
+	if d.quoteMeta.value.PE == nil || *d.quoteMeta.value.PE != 6.42 ||
+		d.plate.value.Primary == nil || d.plate.value.Primary.Name != "银行" ||
+		d.fund.value.Today == nil || d.fund.value.Today.MarketRank != "12/5100" ||
+		len(d.billDates.value) != 1 || d.stockBill["2026-11-26"] == nil ||
+		d.hotRank.value.Current == nil || d.hotRank.value.Current.Rank != 18 ||
+		len(d.limitUps.value) != 1 || d.overview.value.Profile.FullName == "" ||
+		len(d.notices.value) != 1 {
+		t.Fatalf("new detail cache fields did not hydrate cleanly")
+	}
+	if days, ok := reader.detailCache.thsTradeDays(now); !ok || len(days) != 2 {
+		t.Fatalf("shared ths trade days did not persist: %v %v", days, ok)
+	}
+	if pool, ok := reader.detailCache.limitPool("2026-11-25", now); !ok || len(pool) != 1 || pool[0].Code != "601288" {
+		t.Fatalf("shared settled limit pool did not persist: %+v %v", pool, ok)
 	}
 }

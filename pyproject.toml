@@ -1,5 +1,5 @@
 [project]
-name = "adata-macos"
+name = "swimupstream"
 version = "0.1.0"
 requires-python = "==3.12.*"
 dependencies = ["adata==2.9.5", "finshare==2.1.0", "mini-racer==0.14.1"]

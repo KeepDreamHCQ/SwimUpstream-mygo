@@ -9,8 +9,8 @@ import (
 	"slices"
 	"strings"
 
-	"adata/internal/market"
-	"adata/internal/portfolio"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 type Estimate struct {

@@ -7,7 +7,7 @@ import (
 
 // Write replaces path only after the completed contents have been flushed.
 func Write(path string, data []byte) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".adata-*.tmp")
+	file, err := os.CreateTemp(filepath.Dir(path), ".swimupstream-*.tmp")
 	if err != nil {
 		return err
 	}

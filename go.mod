@@ -1,4 +1,4 @@
-module adata
+module swimupstream
 
 go 1.27.4
 

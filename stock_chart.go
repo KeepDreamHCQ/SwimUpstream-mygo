@@ -3,11 +3,14 @@ package main
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
-	"adata/internal/market"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/market"
 )
 
 const chartLeft, chartRight, chartFooter = 55, 14, 22
@@ -33,6 +36,12 @@ func (a *app) chartView(c *ui.Context, d *stockDetail) {
 			}
 			readFeedback(c, "分时", slot, func() { a.loadStockSection(d, true) })
 		}
+	} else if d.period == oneMinuteChart {
+		data = d.oneMinute.value
+		loading = d.oneMinute.busy()
+		if !loading || len(data.points) != 0 {
+			readFeedback(c, "1 分钟走势", d.oneMinute, func() { a.loadStockSection(d, true) })
+		}
 	} else if usesMinuteBars(d.period) {
 		data = d.minutes.value[d.period]
 		loading = d.minutes.busy()
@@ -54,6 +63,11 @@ func (a *app) chartView(c *ui.Context, d *stockDetail) {
 	}
 	t := c.Theme()
 	surface := a.screenTheme().table
+	book := d.activeOrderBook()
+	showOrderBook := d.period == intradayChart && book.Valid()
+	winWidth, _ := c.Size()
+	wideOrderBook := showOrderBook && !d.orderBookCollapsed && winWidth >= 780
+
 	ui.Column(c).FillWidth().Gap(spaceXS).Padding(spaceSM, spaceMD).
 		Background(surface).Border(1, t.Border).Radius(cardRadius).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(spaceSM).Children(func() {
@@ -66,8 +80,25 @@ func (a *app) chartView(c *ui.Context, d *stockDetail) {
 				}
 				statusLabel(c, label).SingleLine()
 			}
-			if d.period >= dayChart {
-				ui.Row(c).AlignItems(ui.Center).Gap(spaceXS).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(spaceXS).Children(func() {
+				if showOrderBook {
+					toggleLabel := "收起五档"
+					if d.orderBookCollapsed {
+						toggleLabel = "展开五档"
+					}
+					if secondaryAction(c, toggleLabel).MinHeight(fieldHeight).Padding(0, spaceSM).Clicked() {
+						d.orderBookCollapsed = !d.orderBookCollapsed
+					}
+				}
+				if d.period == dayChart && len(data.points) > 0 {
+					if target := replayTargetDate(data.points, d.cursor); target != "" {
+						if secondaryAction(c, "分时回放").MinHeight(fieldHeight).Padding(0, spaceSM).
+							Tooltip("回放 " + target + " 历史分时").Clicked() {
+							a.openHistoryReplay(d, target)
+						}
+					}
+				}
+				if d.period >= dayChart {
 					count := float64(len(data.points))
 					secondaryAction(c, "−").MinHeight(fieldHeight).MinWidth(controlHeight).Padding(0, spaceSM).
 						Label("缩小 K 线").Tooltip("缩小 K 线").Disabled(len(data.points) == total).
@@ -76,8 +107,8 @@ func (a *app) chartView(c *ui.Context, d *stockDetail) {
 						Label("放大 K 线").Tooltip("放大 K 线").Disabled(count <= 1).
 						OnClick(func() { d.zoomCandles(total, min(count-1, count/candleZoomStep), 1) })
 					indicatorMenu(c, &d.indicators)
-				})
-			}
+				}
+			})
 		})
 		if len(data.points) == 0 {
 			message := "暂无走势数据"
@@ -85,11 +116,22 @@ func (a *app) chartView(c *ui.Context, d *stockDetail) {
 				message = "正在加载走势…"
 			}
 			ui.Column(c).FillWidth().Height(205).Children(func() { emptyPanel(c, message) })
+		} else if wideOrderBook {
+			ui.Row(c).FillWidth().Gap(spaceMD).AlignItems(ui.Start).Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).Gap(spaceXS).Children(func() {
+					a.stockPlot(c, d, data, surface, total)
+					chartLegend(c, d.indicators, data)
+				})
+				a.orderBookView(c, d, book, 218)
+			})
 		} else {
 			a.stockPlot(c, d, data, surface, total)
 			chartLegend(c, d.indicators, data)
 		}
 	})
+	if showOrderBook && !d.orderBookCollapsed && !wideOrderBook {
+		a.orderBookView(c, d, book, 0)
+	}
 	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(spaceSM).Children(func() {
 		stockTabs(c, "行情周期", &d.period, chartPeriods[:], spaceSM, func() {
 			d.resetChartZoom()
@@ -180,6 +222,8 @@ func chartDate(at time.Time, period int) string {
 	switch {
 	case period == intradayChart || period == fiveDayChart || period >= twoHourChart:
 		return at.Format("2006-01-02 15:04")
+	case period == quarterChart:
+		return fmt.Sprintf("%d Q%d", at.Year(), (int(at.Month())-1)/3+1)
 	case period == yearChart:
 		return at.Format("2006")
 	default:
@@ -201,7 +245,7 @@ func nearestPoint(data chartData, x float32) int {
 func (a *app) stockPlot(c *ui.Context, d *stockDetail, data chartData, surface ui.Color, total int) {
 	_, height := c.Size()
 	t := c.Theme()
-	plot := ui.Box(c).Key("stock-plot").FillWidth().Height(max(222, height-430)).Clip().Focusable().
+	plot := ui.Box(c).Key("stock-plot").FillWidth().Height(max(222, height-464)).Clip().Focusable().
 		Role(ui.RoleImage).Label(chartPeriods[d.period] + "图")
 	if !data.line && total > 1 {
 		plot.Bind(&a.chartPlot).HandleInput(func(ev ui.InputEvent) bool {
@@ -283,6 +327,11 @@ func (a *app) stockPlot(c *ui.Context, d *stockDetail, data chartData, surface u
 			cursor = nearestPoint(data, (px-chartLeft)/width)
 		}
 	}
+	if d.period == dayChart && plot.Shortcut(0, ui.KeyEnter) {
+		if target := replayTargetDate(data.points, cursor); target != "" {
+			a.openHistoryReplay(d, target)
+		}
+	}
 	i := last
 	if cursor >= 0 && cursor <= last {
 		i = cursor
@@ -292,8 +341,26 @@ func (a *app) stockPlot(c *ui.Context, d *stockDetail, data chartData, surface u
 	places := priceDigits(d.stock)
 	if data.line {
 		detail += fmt.Sprintf("  价格 %.*f", places, point.Close)
+		if cursor >= 0 && data.previousClose > 0 {
+			pct := (point.Close - data.previousClose) / data.previousClose * 100
+			detail += fmt.Sprintf("  %+.2f%%", pct)
+		}
 	} else {
 		detail += fmt.Sprintf("  开 %.*f  高 %.*f  低 %.*f  收 %.*f", places, point.Open, places, point.High, places, point.Low, places, point.Close)
+		if cursor >= 0 {
+			var prev float64
+			if point.PreviousClose != nil && *point.PreviousClose > 0 {
+				prev = *point.PreviousClose
+			} else if i > 0 && data.points[i-1].bar.Close > 0 {
+				prev = data.points[i-1].bar.Close
+			}
+			if prev > 0 {
+				detail += fmt.Sprintf("  %+.2f%%", (point.Close-prev)/prev*100)
+			}
+			if point.Turnover != nil {
+				detail += fmt.Sprintf("  换手 %.2f%%", *point.Turnover)
+			}
+		}
 	}
 	if point.Volume != nil {
 		detail += "  量 " + compactQuote(point.Volume, "股")
@@ -440,6 +507,32 @@ func drawChartPrices(p *ui.Painter, left float32, theme *ui.Theme, grid, surface
 		chartLine(p, data.points, xAt, yAt, chartBandColor.Alpha(0.65), false, func(v chartPoint) float64 { return v.values.upper })
 		chartLine(p, data.points, xAt, yAt, chartBandColor.Alpha(0.65), false, func(v chartPoint) float64 { return v.values.lower })
 	}
+	// Annotate visible window high/low extremes matching reference candlestick markers.
+	if len(data.points) > 1 {
+		hiIdx, loIdx := 0, 0
+		for i := 1; i < len(data.points); i++ {
+			if data.points[i].bar.High > data.points[hiIdx].bar.High {
+				hiIdx = i
+			}
+			if data.points[i].bar.Low < data.points[loIdx].bar.Low {
+				loIdx = i
+			}
+		}
+		drawExtreme := func(idx int, val float64, above bool) {
+			txt := fmt.Sprintf("%.*f", places, val)
+			tw, _ := p.MeasureText(0, ui.Span{Text: txt, Size: 10})
+			x := max(box.X, min(box.X+box.W-tw, xAt(idx)-tw/2))
+			y := yAt(val) + 2
+			if above {
+				y = max(box.Y, yAt(val)-13)
+			} else {
+				y = min(box.Y+box.H-12, yAt(val)+2)
+			}
+			p.Text(x, y, txt, 10, theme.Text)
+		}
+		drawExtreme(hiIdx, data.points[hiIdx].bar.High, true)
+		drawExtreme(loIdx, data.points[loIdx].bar.Low, false)
+	}
 }
 
 func absY(v float32) float32 {
@@ -567,9 +660,295 @@ func chartTimeAxis(p *ui.Painter, theme *ui.Theme, r, box ui.Rect, data chartDat
 		label := at.Format("06-01-02")
 		if period == yearChart {
 			label = at.Format("2006")
+		} else if period == quarterChart {
+			label = fmt.Sprintf("%dQ%d", at.Year()%100, (int(at.Month())-1)/3+1)
 		} else if period >= twoHourChart {
 			label = at.Format("01-02 15:04")
 		}
 		labelAt(box.X+data.xAt(index)*box.W, label)
 	}
+}
+
+func replayTargetDate(points []chartPoint, cursor int) string {
+	if len(points) == 0 {
+		return ""
+	}
+	idx := cursor
+	if idx < 0 || idx >= len(points) {
+		idx = len(points) - 1
+	}
+	now := time.Now().In(market.Beijing)
+	today := now.Format(time.DateOnly)
+	day := points[idx].bar.At.In(market.Beijing).Format(time.DateOnly)
+	// Before market close, skip today's unclosed candle when choosing default replay date.
+	if day == today && now.Hour()*60+now.Minute() < 15*60+5 {
+		if idx > 0 {
+			return points[idx-1].bar.At.In(market.Beijing).Format(time.DateOnly)
+		}
+		return ""
+	}
+	return day
+}
+
+func (a *app) orderBookView(c *ui.Context, d *stockDetail, book *market.OrderBook, fixedWidth float32) {
+	t := c.Theme()
+	places := priceDigits(d.stock)
+	preClose := float64(d.quote.value.PreviousClose) / market.PriceScale
+	isHK := d.stock.Exchange == "HK"
+	shareUnit := 100.0
+	if isHK {
+		shareUnit = 1.0
+	}
+
+	metricOf := func(lv market.OrderLevel) float64 {
+		if lv.Price <= 0 || lv.Volume <= 0 {
+			return 0
+		}
+		if d.orderBookMode == 1 {
+			return (float64(lv.Price) / market.PriceScale) * lv.Volume
+		}
+		return lv.Volume / shareUnit
+	}
+	var maxVal, buyVol, sellVol, buyAmt, sellAmt float64
+	for i := range 5 {
+		maxVal = max(maxVal, metricOf(book.Buy[i]), metricOf(book.Sell[i]))
+		buyVol += book.Buy[i].Volume
+		sellVol += book.Sell[i].Volume
+		buyAmt += (float64(book.Buy[i].Price) / market.PriceScale) * book.Buy[i].Volume
+		sellAmt += (float64(book.Sell[i].Price) / market.PriceScale) * book.Sell[i].Volume
+	}
+	totalVol := buyVol + sellVol
+	var buyRatio float32 = 0.5
+	var weibi *float64
+	if totalVol > 0 {
+		buyRatio = float32(buyVol / totalVol)
+		wb := (buyVol - sellVol) / totalVol * 100
+		weibi = &wb
+	}
+	weicha := (buyVol - sellVol) / shareUnit
+
+	formatLevelVal := func(lv market.OrderLevel) string {
+		if lv.Volume <= 0 {
+			return "—"
+		}
+		if d.orderBookMode == 1 {
+			amt := (float64(lv.Price) / market.PriceScale) * lv.Volume
+			return compactQuote(&amt, "")
+		}
+		qty := lv.Volume / shareUnit
+		if qty >= 1e4 {
+			return fmt.Sprintf("%.1f万", qty/1e4)
+		}
+		return fmt.Sprintf("%.0f", qty)
+	}
+
+	col := ui.Column(c).Gap(spaceXS).Padding(spaceSM).Radius(cardRadius).
+		Background(t.Surface).Border(1, t.Border).Label("五档盘口")
+	if fixedWidth > 0 {
+		col.Width(fixedWidth)
+	} else {
+		col.FillWidth()
+	}
+	col.Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(spaceXS).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(spaceXS).Children(func() {
+				ui.Text(c, "五档").FontWeight(600).SingleLine()
+				if weibi != nil {
+					ui.Text(c, "委 "+scalar(weibi, "%", true)).FontSize(metaSize).FontWeight(600).
+						FontFeatures("tnum").TextColor(numberColor(c, weibi)).SingleLine()
+				}
+			})
+			stockTabs(c, "盘口口径", &d.orderBookMode, []string{"量", "额"}, spaceSM, func() {})
+		})
+		drawSide := func(labelPrefix string, levels [5]market.OrderLevel, reverse bool, barColor ui.Color) {
+			for step := range 5 {
+				idx := step
+				if reverse {
+					idx = 4 - step
+				}
+				lv := levels[idx]
+				priceText := "—"
+				priceColor := t.TextMuted
+				if lv.Price > 0 {
+					pf := float64(lv.Price) / market.PriceScale
+					priceText = fmt.Sprintf("%.*f", places, pf)
+					if preClose > 0 {
+						diff := pf - preClose
+						priceColor = numberColor(c, &diff)
+					} else {
+						priceColor = t.Text
+					}
+				}
+				var pct float32
+				if maxVal > 0 {
+					pct = float32(metricOf(lv) / maxVal)
+				}
+				rowLabel := fmt.Sprintf("%s%d", labelPrefix, idx+1)
+				row := ui.Row(c).FillWidth().Height(22).AlignItems(ui.Center).Justify(ui.SpaceBetween).
+					Gap(spaceXS).Padding(0, spaceXS).Radius(4).Cursor(ui.CursorPointer).
+					Tooltip(rowLabel + " " + priceText + " · 点击复制价格").
+					Draw(func(p *ui.Painter, r ui.Rect) {
+						if pct > 0 {
+							bw := r.W * pct
+							p.Fill(ui.Rect{X: r.X + r.W - bw, Y: r.Y + 2, W: bw, H: r.H - 4}, barColor.Alpha(0.18), 3)
+						}
+					}).Children(func() {
+					statusLabel(c, rowLabel).SingleLine()
+					ui.Text(c, priceText).FontSize(metaSize).FontWeight(600).FontFeatures("tnum").
+						TextColor(priceColor).SingleLine()
+					ui.Text(c, formatLevelVal(lv)).FontSize(metaSize).FontFeatures("tnum").
+						TextColor(t.TextMuted).SingleLine()
+				})
+				if lv.Price > 0 && row.Clicked() {
+					mygo.Clipboard.WriteText(priceText)
+					d.notice = "已复制价格 " + priceText
+				}
+			}
+		}
+		drawSide("卖", book.Sell, true, lossColor)
+		ui.Box(c).FillWidth().Height(1).Background(t.Border)
+		drawSide("买", book.Buy, false, gainColor)
+		splitBar(c, buyRatio, gainColor, lossColor)
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(spaceXS).Children(func() {
+			buyText, sellText := "—", "—"
+			if totalVol > 0 {
+				if d.orderBookMode == 1 {
+					buyText = compactQuote(&buyAmt, "")
+					sellText = compactQuote(&sellAmt, "")
+				} else {
+					b, s := buyVol/shareUnit, sellVol/shareUnit
+					buyText = compactQuote(&b, "")
+					sellText = compactQuote(&s, "")
+				}
+			}
+			ui.Text(c, "买 "+buyText).FontSize(metaSize).FontFeatures("tnum").TextColor(gainColor).SingleLine()
+			wcLabel := "委差 " + signedMoney(&weicha)
+			if isHK {
+				wcLabel = strings.TrimSuffix(wcLabel, "元") + "股"
+			} else {
+				wcLabel = strings.TrimSuffix(wcLabel, "元") + "手"
+			}
+			statusLabel(c, wcLabel).FontFeatures("tnum").SingleLine().Ellipsis("…").Tooltip(wcLabel)
+			ui.Text(c, "卖 "+sellText).FontSize(metaSize).FontFeatures("tnum").TextColor(lossColor).SingleLine()
+		})
+	})
+}
+
+func (a *app) historyReplayDialog(c *ui.Context, d *stockDetail) {
+	// Build sorted trading dates from loaded day K bars for prev/next navigation.
+	var dates []string
+	if slot := d.charts[chartChoice{period: dayChart, adjust: d.adjust}]; slot != nil {
+		for _, pt := range slot.value.points {
+			dates = append(dates, pt.bar.At.In(market.Beijing).Format(time.DateOnly))
+		}
+	}
+	curIdx := slices.Index(dates, d.replayDate)
+	canPrev := curIdx > 0
+	canNext := curIdx >= 0 && curIdx < len(dates)-1
+	if canNext {
+		now := time.Now().In(market.Beijing)
+		if dates[curIdx+1] == now.Format(time.DateOnly) && now.Hour()*60+now.Minute() < 15*60+5 {
+			canNext = false
+		}
+	}
+
+	ui.Modal(c, &d.replayOpen, func() {
+		t := c.Theme()
+		winW, winH := c.Size()
+		w := min(float32(660), max(float32(520), winW-spaceXL*2))
+		ui.Column(c).Width(w).MaxHeight(winH-spaceXL*2).Gap(spaceSM).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(spaceSM).Children(func() {
+				pageTitle(c, d.stock.Title()+" · 历史分时回放").SingleLine().Ellipsis("…")
+				ui.Row(c).AlignItems(ui.Center).Gap(spaceXS).Children(func() {
+					if secondaryAction(c, "上一交易日").MinHeight(fieldHeight).Disabled(!canPrev || d.replay.busy()).Clicked() {
+						a.openHistoryReplay(d, dates[curIdx-1])
+					}
+					statusLabel(c, d.replayDate).FontFeatures("tnum").SingleLine()
+					if secondaryAction(c, "下一交易日").MinHeight(fieldHeight).Disabled(!canNext || d.replay.busy()).Clicked() {
+						a.openHistoryReplay(d, dates[curIdx+1])
+					}
+					if secondaryAction(c, "关闭").MinHeight(fieldHeight).Clicked() {
+						d.replayOpen = false
+					}
+				})
+			})
+			readFeedback(c, "历史分时", d.replay, func() {
+				d.replay = marketRead[market.HistoryIntraday]{}
+				a.openHistoryReplay(d, d.replayDate)
+			})
+			pts := d.replay.value.Points
+			if len(pts) == 0 {
+				if !d.replay.busy() {
+					analysisEmpty(c, "该交易日暂无历史分时数据")
+				}
+				return
+			}
+			places := priceDigits(d.stock)
+			currency := market.CurrencyUnit(d.stock.Instrument().CurrencyCode())
+			openP := float64(pts[0].Price) / market.PriceScale
+			closeP := float64(pts[len(pts)-1].Price) / market.PriceScale
+			highP, lowP, totalAmt := openP, openP, 0.0
+			minutes := make([]market.MinuteQuote, len(pts))
+			for i, pt := range pts {
+				pf := float64(pt.Price) / market.PriceScale
+				highP, lowP = max(highP, pf), min(lowP, pf)
+				totalAmt += pt.Amount
+				minutes[i] = market.MinuteQuote{At: pt.At, Price: pt.Price, Average: pt.Average}
+			}
+			var pct *float64
+			pre := float64(d.replay.value.PreviousClose) / market.PriceScale
+			if pre > 0 {
+				p := (closeP - pre) / pre * 100
+				pct = &p
+			}
+			quoteMetrics(c, []stockMetric{
+				{"开盘", fmt.Sprintf("%.*f", places, openP)},
+				{"最高", fmt.Sprintf("%.*f", places, highP)},
+				{"最低", fmt.Sprintf("%.*f", places, lowP)},
+				{"收盘", fmt.Sprintf("%.*f (%s)", places, closeP, scalar(pct, "%", true))},
+			})
+			replayData := intradayData(market.Quote{PreviousClose: d.replay.value.PreviousClose, Minutes: minutes}, d.stock.Code)
+			for i := range pts {
+				v := pts[i].Volume
+				replayData.points[i].bar.Volume = &v
+			}
+			surface := a.screenTheme().table
+			plotH := min(float32(250), max(float32(150), winH-250))
+			plot := ui.Box(c).FillWidth().Height(plotH).Clip().Focusable().
+				Background(surface).Radius(cardRadius).Border(1, t.Border).
+				Role(ui.RoleImage).Label("历史分时图 " + d.replayDate)
+			last := len(replayData.points) - 1
+			if plot.Shortcut(0, ui.KeyLeft) {
+				if d.replayCursor < 0 {
+					d.replayCursor = last
+				} else {
+					d.replayCursor = max(0, d.replayCursor-1)
+				}
+			}
+			if plot.Shortcut(0, ui.KeyRight) {
+				if d.replayCursor < 0 {
+					d.replayCursor = last
+				} else {
+					d.replayCursor = min(last, d.replayCursor+1)
+				}
+			}
+			cursor := d.replayCursor
+			if px, _, over := plot.PointerPosition(); over {
+				width := plot.Bounds().W - chartLeft - chartRight
+				if width > 0 {
+					cursor = nearestPoint(replayData, (px-chartLeft)/width)
+				}
+			}
+			idx := last
+			if cursor >= 0 && cursor <= last {
+				idx = cursor
+			}
+			curPt := replayData.points[idx].bar
+			detail := fmt.Sprintf("%s  价格 %.*f  成交额 %s", curPt.At.In(market.Beijing).Format("15:04"), places, curPt.Close, compactQuote(&totalAmt, currency))
+			plot.Description(detail).Draw(func(p *ui.Painter, r ui.Rect) {
+				drawStockPlot(p, r, t, surface, replayData, intradayChart, chartIndicators{volume: true}, cursor, d.stock.Code, places)
+			})
+			statusLabel(c, detail).FontFeatures("tnum").SingleLine()
+		})
+	}).Label("历史分时回放").Padding(spaceLG).Radius(dialogRadius).Background(c.Theme().Surface).Border(1, c.Theme().Border)
 }

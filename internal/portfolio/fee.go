@@ -5,7 +5,7 @@ import (
 	"math/big"
 	"strings"
 
-	"adata/internal/market"
+	"swimupstream/internal/market"
 )
 
 // FeeRate is a fraction of the trade amount in millionths (0.025% is 250).

@@ -1,8 +1,8 @@
 {
-  "name": "aData",
-  "identifier": "com.example.adata",
+  "name": "SwimUpstream",
+  "identifier": "com.example.swimupstream",
   "version": "1.0.0",
-  "icon": "resources/adata-icon.png",
+  "icon": "resources/swimupstream-icon.png",
   "out": "build",
   "macos": {
     "infoPlist": {

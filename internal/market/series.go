@@ -18,6 +18,7 @@ const (
 	Day         Period = 1
 	Week        Period = 2
 	Month       Period = 3
+	OneMinute   Period = 4
 	FiveMinutes Period = 5
 )
 
@@ -188,4 +189,70 @@ func (d Data) finShareSeries(ctx context.Context, code string, period Period, ad
 		err = errors.New("FinShare 未返回有效 K 线")
 	}
 	return bars, err
+}
+
+func (d Data) eastmoneyMinuteSeries(ctx context.Context, stock Stock, start, end time.Time) ([]Bar, error) {
+	secid := eastmoneySecID(stock)
+	if secid == "" {
+		return nil, errSecurityNotFound
+	}
+	params := url.Values{
+		"secid":   {secid},
+		"klt":     {"1"},
+		"fqt":     {"0"},
+		"end":     {end.In(Beijing).Format("20060102")},
+		"iscca":   {"1"},
+		"fields1": {"f1,f2,f3,f4,f5"},
+		"fields2": {"f51,f52,f53,f54,f55,f56,f57,f59,f61"},
+		"ut":      {"f057cbcbce2a86e2866ab8877db1d059"},
+		"forcect": {"1"},
+		"lmt":     {"1000"},
+	}
+	body, err := d.publicGetWithTimeout(ctx, detailReadTimeout, "东方财富", "https://push2his.eastmoney.com/api/qt/stock/kline/get?"+params.Encode(), "https://quote.eastmoney.com/")
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Data *struct {
+			Klines []string `json:"klines"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil || resp.Data == nil {
+		return nil, errors.New("东方财富 1 分钟 K 线格式无效")
+	}
+	shareFactor := 100.0
+	if stock.Exchange == "HK" {
+		shareFactor = 1.0
+	}
+	from := start.In(Beijing)
+	bars := make([]Bar, 0, len(resp.Data.Klines))
+	for _, row := range resp.Data.Klines {
+		parts := strings.Split(row, ",")
+		if len(parts) < 7 {
+			continue
+		}
+		at, err := time.ParseInLocation("2006-01-02 15:04", parts[0], Beijing)
+		if err != nil || at.Before(from) {
+			continue
+		}
+		open, closeP, high, low := finiteNumber(parts[1]), finiteNumber(parts[2]), finiteNumber(parts[3]), finiteNumber(parts[4])
+		if open == nil || closeP == nil || high == nil || low == nil || *low <= 0 || *low > min(*open, *closeP) || *high < max(*open, *closeP) {
+			continue
+		}
+		bar := Bar{At: at, Open: *open, High: *high, Low: *low, Close: *closeP}
+		if v := quoteNumber(parts[5]); v != nil {
+			val := *v * shareFactor
+			bar.Volume = &val
+		}
+		bar.Amount = quoteNumber(parts[6])
+		if len(parts) > 8 {
+			bar.Turnover = quoteNumber(parts[8])
+		}
+		bars = append(bars, bar)
+	}
+	if len(bars) == 0 {
+		return nil, errors.New("东方财富未返回有效 1 分钟 K 线")
+	}
+	slices.SortFunc(bars, func(a, b Bar) int { return a.At.Compare(b.At) })
+	return bars, nil
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/longbridge/openapi-go/config"
 	"github.com/longbridge/openapi-go/fundamental"
 	lbquote "github.com/longbridge/openapi-go/quote"
+	"swimupstream/internal/localfile"
 )
 
 const LongbridgeSource = "长桥"
@@ -42,11 +43,11 @@ func (d Data) runBridge(ctx context.Context, result any, args ...string) error {
 }
 
 func OpenData() (Data, error) {
-	dir, err := os.UserConfigDir()
+	dir, err := localfile.ConfigDir()
 	if err != nil {
-		return Data{}, errors.New("无法定位长桥配置目录")
+		return Data{}, fmt.Errorf("无法定位长桥配置目录 · %w", err)
 	}
-	path := filepath.Join(dir, "aData", "longbridge.toml")
+	path := filepath.Join(dir, "longbridge.toml")
 	var options []config.Option
 	if _, err := os.Stat(path); err == nil {
 		options = append(options, config.WithFilePath(path))
@@ -114,7 +115,7 @@ func (d Data) Series(ctx context.Context, code string, period Period, adjust Adj
 	if err := instrument.Validate(); err != nil {
 		return nil, err
 	}
-	if period != Day && period != Week && period != Month && period != FiveMinutes {
+	if period != Day && period != Week && period != Month && period != OneMinute && period != FiveMinutes {
 		return nil, errors.New("未知行情周期")
 	}
 	if adjust < Unadjusted || adjust > BackwardAdjusted {
@@ -125,6 +126,22 @@ func (d Data) Series(ctx context.Context, code string, period Period, adjust Adj
 	}
 	ctx, done := context.WithTimeout(ctx, ReadTimeout)
 	defer done()
+	if period == OneMinute && security.Code != "" {
+		bars, emErr := d.eastmoneyMinuteSeries(ctx, security, start, end)
+		if emErr == nil {
+			return bars, nil
+		}
+		if symbol := longbridgeSymbol(instrument); d.HasLongbridge() && symbol != "" && ctx.Err() == nil {
+			readCtx, cancel := context.WithTimeout(ctx, longbridgeReadTimeout)
+			lbBars, lbErr := d.candles(readCtx, symbol, period, adjust, start, end)
+			cancel()
+			if lbErr == nil {
+				return lbBars, nil
+			}
+			return nil, errors.Join(emErr, lbErr)
+		}
+		return nil, emErr
+	}
 	var tencentErr error
 	if period != FiveMinutes && security.Code != "" {
 		readCtx, cancel := context.WithTimeout(ctx, tencentHistoryTimeout)
@@ -179,6 +196,8 @@ func (d Data) candles(ctx context.Context, symbol string, period Period, adjust 
 		candlePeriod = lbquote.PeriodWeek
 	case Month:
 		candlePeriod = lbquote.PeriodMonth
+	case OneMinute:
+		candlePeriod = lbquote.PeriodOneMinute
 	case FiveMinutes:
 		candlePeriod = lbquote.PeriodFiveMinute
 	default:
@@ -211,6 +230,8 @@ func (d Data) candles(ctx context.Context, symbol string, period Period, adjust 
 		if period == FiveMinutes {
 			// Longbridge timestamps a minute candle at its opening time.
 			bar.At = bar.At.Add(5 * time.Minute)
+		} else if period == OneMinute {
+			bar.At = bar.At.Add(time.Minute)
 		}
 		bars = append(bars, bar)
 	}

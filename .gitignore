@@ -1,4 +1,5 @@
 /build/
+/docs/
 /.mygo/
 /.venv/
 __pycache__/

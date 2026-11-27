@@ -3,7 +3,7 @@ package main
 import (
 	"time"
 
-	"adata/internal/market"
+	"swimupstream/internal/market"
 )
 
 type quoteResult struct {

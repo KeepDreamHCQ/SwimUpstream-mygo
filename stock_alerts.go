@@ -5,17 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"adata/internal/market"
-	"adata/internal/portfolio"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"swimupstream/internal/localfile"
+	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 const defaultAlertRepeat = 2 * time.Minute
@@ -64,7 +64,7 @@ type listPriceAlertEditor struct {
 }
 
 func alertNotificationID(code string, id market.AlertID) string {
-	return fmt.Sprintf("adata-alert:%s:%d:%d", code, id.Kind, id.Direction)
+	return fmt.Sprintf("swimupstream-alert:%s:%d:%d", code, id.Kind, id.Direction)
 }
 
 func formatAlertPercent(target int64) string {
@@ -87,9 +87,9 @@ func (a *app) openWatch() {
 	if p.watch != nil {
 		return
 	}
-	dir, err := os.UserConfigDir()
+	dir, err := localfile.ConfigDir()
 	if err == nil {
-		p.watch, err = market.OpenWatch(filepath.Join(dir, "aData", "watch.json"))
+		p.watch, err = market.OpenWatch(filepath.Join(dir, "watch.json"))
 	}
 	if err != nil {
 		err = fmt.Errorf("无法读取自选和提醒 · %w", err)
@@ -264,7 +264,7 @@ func (a *app) editPriceAlerts(c *ui.Context, stock market.Stock, editor *priceAl
 				statusLabel(c, target).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(target)
 			})
 			ui.Scroll(c).FillWidth().MaxHeight(height - 160).Gap(spaceSM).Children(func() {
-				statusLabel(c, "aData 运行时，交易时段内每分钟检查；未点「我知道了」的通知每两分钟重发。").Wrap()
+				statusLabel(c, "SwimUpstream 运行时，交易时段内每分钟检查；未点「我知道了」的通知每两分钟重发。").Wrap()
 				for i, label := range alertLabels {
 					tradeField(c, label+"（"+unit+"）", &editor.alertInput[i], "留空停用").FillWidth()
 					var summary string
