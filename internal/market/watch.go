@@ -7,10 +7,8 @@ import (
 	"maps"
 	"math/big"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"adata/internal/localfile"
@@ -196,16 +194,9 @@ type WatchList struct {
 }
 
 func OpenWatch(path string) (*WatchList, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := localfile.Lock(path)
 	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		lock.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
+		if errors.Is(err, localfile.ErrLocked) {
 			return nil, errors.New("另一个 aData 实例正在使用自选和提醒")
 		}
 		return nil, err

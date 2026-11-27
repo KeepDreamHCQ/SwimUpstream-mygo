@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 
 	"adata/internal/localfile"
 )
@@ -33,16 +32,9 @@ func (a *app) openSearchHistory() {
 }
 
 func (h *searchHistory) load(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := localfile.Lock(path)
 	if err != nil {
-		return err
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		lock.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
+		if errors.Is(err, localfile.ErrLocked) {
 			return errors.New("另一个 aData 实例正在使用搜索记录")
 		}
 		return err
