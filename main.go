@@ -17,16 +17,17 @@ const (
 )
 
 type app struct {
-	window    *mygo.Window
-	ctx       context.Context
-	data      market.Data
-	dataError error
-	tab       int
-	market    marketPage
-	favorites stockBrowser
-	portfolio portfolioPage
+	window      *mygo.Window
+	ctx         context.Context
+	data        market.Data
+	dataError   error
+	tab         int
+	market      marketPage
+	favorites   stockBrowser
+	portfolio   portfolioPage
 	settings    appSettings
 	menuBar     menuBar
+	listRefresh listQuoteRefresh
 	detailCache stockDetailCache
 	chartPlot   ui.Handle
 
@@ -126,14 +127,18 @@ func main() {
 				_ = a.portfolio.ledger.Close()
 			}
 		})
-		if a.tab == portfolioTab {
-			a.openPortfolio()
-		} else if a.tab == favoritesTab {
-			a.openFavorites()
-		}
+		a.loadLocalStocks()
 		a.installMenuBar()
+		initialQuotes := statusBarQuotes
+		if a.tab == portfolioTab {
+			initialQuotes |= holdingQuotes
+		} else if a.tab == favoritesTab {
+			initialQuotes |= favoriteQuotes
+		}
+		a.refreshListQuotes(initialQuotes)
 		a.installAlertNotifications()
 		a.startPriceAlerts()
+		a.startListQuoteRefresh()
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)

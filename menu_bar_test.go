@@ -37,6 +37,14 @@ func newMenuBarFixture(t *testing.T) *app {
 	return a
 }
 
+func mergeMenuQuoteFixtures(menu *menuBar, instruments []market.Instrument, results []quoteResult) {
+	for i, result := range results {
+		instrument := instruments[i]
+		result.quote.Currency = instrument.Currency
+		menu.mergeQuote(instrument, result, true)
+	}
+}
+
 func TestMenuBarDisclosurePersists(t *testing.T) {
 	a := newMenuBarFixture(t)
 	options := ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}}
@@ -166,11 +174,11 @@ func TestMenuBarSummaryAndQuotes(t *testing.T) {
 	}
 	oldTime := now.AddDate(0, 0, -1)
 	instruments := []market.Instrument{hkd.Instrument(), unheld.Instrument()}
-	a.menuBar.mergeQuotes(instruments, []quoteResult{
+	mergeMenuQuoteFixtures(&a.menuBar, instruments, []quoteResult{
 		{quote: market.Quote{PreviousClose: 200_000, Open: 180_000, Last: market.MinuteQuote{Price: 190_000, At: oldTime}}},
 		{quote: market.Quote{PreviousClose: 90_000, Open: 125_000, Last: market.MinuteQuote{Price: 110_000, At: now}}},
 	})
-	a.menuBar.mergeQuotes(instruments, []quoteResult{
+	mergeMenuQuoteFixtures(&a.menuBar, instruments, []quoteResult{
 		{err: errors.New("行情暂不可用")},
 		{quote: market.Quote{PreviousClose: 90_000, Last: market.MinuteQuote{Price: 100_000, At: now}}},
 	})
@@ -453,7 +461,7 @@ func TestMenuBarNavigationAndContextMenu(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	a.menuBar.mergeQuotes([]market.Instrument{fav.Instrument()}, []quoteResult{
+	mergeMenuQuoteFixtures(&a.menuBar, []market.Instrument{fav.Instrument()}, []quoteResult{
 		{quote: market.Quote{PreviousClose: 100_000, Open: 102_000, Last: market.MinuteQuote{Price: 105_000, At: now}}},
 	})
 
@@ -482,7 +490,7 @@ func TestMenuBarNavigationAndContextMenu(t *testing.T) {
 		a.settings.open = true
 		a.portfolio.showHistory = true
 		a.portfolio.editing = true
-		a.openStock(&a.portfolio.positions, cny, nil)
+		a.openStock(&a.portfolio.positions, cny)
 		if err := menu.Click(target); err != nil {
 			t.Fatalf("click %q: %v", target, err)
 		}
@@ -649,5 +657,121 @@ func TestMenuBarFlyoutUsesNonPopoverPanel(t *testing.T) {
 		opts.Height != menuBarMaxHeight || opts.MaxHeight != menuBarMaxHeight ||
 		opts.Content == nil {
 		t.Fatalf("unexpected menu bar flyout options: %+v", opts)
+	}
+}
+
+func TestRealtimeQuotesStaySyncedAcrossMenuBarAndDetail(t *testing.T) {
+	a := newMenuBarFixture(t)
+	now := time.Now().In(market.Beijing).Truncate(time.Minute)
+	stock := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+	hk := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+
+	for _, trade := range []portfolio.Trade{
+		{Instrument: stock.Instrument(), Name: stock.Name, Side: portfolio.Buy, At: now.AddDate(0, 0, -1), Quantity: 500, Price: 79_100, Fee: 7_800},
+		{Instrument: hk.Instrument(), Name: hk.Name, Side: portfolio.Buy, At: now.AddDate(0, 0, -1), Quantity: 100, Price: 4_000_000},
+	} {
+		if err := a.portfolio.ledger.Upsert(trade); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, s := range []market.Stock{stock, hk} {
+		if err := a.market.watch.Update(market.WatchEntry{Stock: s, Favorite: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.portfolio.revalue(now)
+
+	// Start with an older holding quote lacking Open (with minutes) and an error on favorites.
+	early := now.Add(-10 * time.Minute)
+	minutes := []market.MinuteQuote{{At: early, Price: 80_200, Average: 80_200}}
+	a.portfolio.quotes = map[market.Instrument]market.Quote{
+		stock.Instrument(): {PreviousClose: 80_200, Minutes: minutes, Last: market.MinuteQuote{At: early, Price: 80_200}},
+	}
+	a.portfolio.quoteErrors = map[market.Instrument]error{stock.Instrument(): errors.New("临时超时")}
+	a.menuBar.quotes = map[market.Instrument]quoteResult{
+		stock.Instrument(): {quote: a.portfolio.quotes[stock.Instrument()], err: errors.New("临时超时")},
+	}
+	a.portfolio.revalue(now)
+
+	// 1. Opening detail immediately inherits the shared live quote without stale MinuteError.
+	a.portfolio.quotes[stock.Instrument()] = market.Quote{
+		PreviousClose: 80_200, Minutes: minutes, MinuteError: errors.New("旧分时失败"),
+		Last: market.MinuteQuote{At: early, Price: 80_200},
+	}
+	a.openStock(&a.portfolio.positions, stock)
+	detail := a.portfolio.positions.detail
+	if detail.quote.value.Latest().Price != 80_200 || detail.quote.value.MinuteError != nil {
+		t.Fatalf("detail did not seed clean shared quote: %+v", detail.quote.value)
+	}
+
+	// 2. Detail fetching a newer quote syncs immediately into menu bar holdings, favorites, and revalues P&L.
+	vol := 8.5849809e7
+	fresh := market.Quote{
+		PreviousClose: 80_200, Open: 80_000, High: 80_600, Low: 79_600, Volume: &vol,
+		Last: market.MinuteQuote{At: now, Price: 79_700}, Source: market.FinShareSource,
+	}
+	detail.quote = marketRead[market.Quote]{value: fresh, at: now}
+	a.syncQuote(stock.Instrument(), fresh, now, detail)
+
+	if got := a.portfolio.quotes[stock.Instrument()]; got.Latest().Price != 79_700 || got.Open != 80_000 ||
+		len(got.Minutes) != 1 || a.portfolio.quoteErrors[stock.Instrument()] != nil {
+		t.Fatalf("portfolio quote did not sync from detail: %+v err=%v", got, a.portfolio.quoteErrors[stock.Instrument()])
+	}
+	if got := a.menuBar.quotes[stock.Instrument()]; got.quote.Latest().Price != 79_700 || got.quote.Open != 80_000 || got.err != nil {
+		t.Fatalf("menu bar favorite quote did not sync from detail: %+v", got)
+	}
+	menu := ui.NewTester(a.menuBarView, menuBarWidth, menuBarMaxHeight)
+	for _, want := range []string{"3985.00", "+29.22", "-25.00", "-0.62%", "7.97", "+0.74%", "今开 8"} {
+		if !menu.HasText(want) {
+			t.Fatalf("menu bar missing synced %q: %q", want, menu.Texts())
+		}
+	}
+	if menu.HasText("8.02") || menu.HasText("+1.37%") {
+		t.Fatalf("menu bar still shows stale quote after detail sync: %q", menu.Texts())
+	}
+	main := ui.NewTester(a.view, windowWidth, windowHeight)
+	a.tab = portfolioTab
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		main.SetSize(size[0], size[1])
+		main.Frame()
+		if !main.HasText("7.97") || !main.HasText("-0.05  -0.62%") || !main.HasText("8.00") {
+			t.Fatalf("detail view missing synced quote at %dx%d: %q", size[0], size[1], main.Texts())
+		}
+	}
+
+	// 3. Portfolio/menu bar receiving a newer fallback quote (without High/Low/Open) syncs into detail while keeping same-day range & open.
+	newer := now.Add(time.Minute)
+	fallback := market.Quote{
+		PreviousClose: 80_200,
+		Minutes:       []market.MinuteQuote{{At: early, Price: 80_200}, {At: newer, Price: 79_900}},
+		Source:        "AData",
+	}
+	a.syncQuote(stock.Instrument(), fallback, newer, nil)
+	if got := detail.quote.value; got.Latest().Price != 79_900 || got.Open != 80_000 || got.High != 80_600 || got.Low != 79_600 || len(got.Minutes) != 2 {
+		t.Fatalf("detail did not sync fallback quote with preserved intraday range: %+v", got)
+	}
+	if got := a.menuBar.quotes[stock.Instrument()].quote; got.Latest().Price != 79_900 || got.Open != 80_000 {
+		t.Fatalf("favorites did not sync from portfolio: %+v", got)
+	}
+
+	// 4. HK detail opened before currency confirmation still syncs with HKD holdings/favorites, and alert quotes sync too.
+	a.openStock(&a.market.stockBrowser, market.Stock{Code: "00700.HK", Exchange: "HK"})
+	hkQuote := market.Quote{
+		PreviousClose: 4_100_000, Open: 4_120_000,
+		Last: market.MinuteQuote{At: now, Price: 4_150_000}, Source: market.FinShareSource,
+	}
+	a.applyAlertQuotes([]market.Stock{hk}, []quoteResult{{quote: hkQuote}}, now)
+	if got := a.market.detail.quote.value; got.Latest().Price != 4_150_000 || got.Open != 4_120_000 {
+		t.Fatalf("HK detail without currency did not sync from alert quote: %+v", got)
+	}
+	if got := a.portfolio.quotes[hk.Instrument()]; got.Latest().Price != 4_150_000 {
+		t.Fatalf("HK portfolio holding did not sync from alert quote: %+v", got)
+	}
+
+	// 5. Same-day future timestamps (> 2 min ahead) are flagged by staleQuoteTime during trading hours.
+	tradingNow := time.Date(2026, 11, 27, 10, 12, 0, 0, market.Beijing)
+	futureQuote := market.MinuteQuote{At: time.Date(2026, 11, 27, 15, 0, 0, 0, market.Beijing), Price: 80_200}
+	if got := staleQuoteTime(futureQuote, "601288", nil, tradingNow); got != "11-27 15:00" {
+		t.Fatalf("staleQuoteTime(future) = %q, want 11-27 15:00", got)
 	}
 }

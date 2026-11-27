@@ -63,20 +63,11 @@ func TestStockSearchOpensDetailAndRestoresResults(t *testing.T) {
 		!view.HasText("没有匹配的股票") || a.market.detail != nil {
 		t.Fatalf("failed search left landing page or missed error: mode=%v texts=%q", a.market.mode, view.Texts())
 	}
-	a.market.catalog.err = errors.New("名单损坏")
-	a.showStockSearch("建行农业银行都没有", market.Stock{})
+	a.showStockSearch(nil, errors.New("连接失败"))
 	view.Frame()
-	if a.market.mode != marketLanding || view.HasText("搜索结果") || !view.HasText("无法读取股票名单 · 名单损坏") {
-		t.Fatalf("catalog error left landing page: mode=%v texts=%q", a.market.mode, view.Texts())
+	if a.market.mode != marketLanding || view.HasText("搜索结果") || !view.HasText("证券搜索失败 · 连接失败") {
+		t.Fatalf("search error left landing page: mode=%v texts=%q", a.market.mode, view.Texts())
 	}
-	a.market.catalog.err = nil
-	a.market.hkCatalog.err = errors.New("连接失败")
-	a.showStockSearch("腾讯", market.Stock{})
-	view.Frame()
-	if a.market.mode != marketLanding || view.HasText("搜索结果") || !view.HasText("港股名单暂不可用，请试用港股代码查询") {
-		t.Fatalf("HK catalog error left landing page: mode=%v texts=%q", a.market.mode, view.Texts())
-	}
-	a.market.hkCatalog.err = nil
 	search("银行", false)
 	if len(a.market.matches) < 2 || a.market.detail != nil {
 		t.Fatal("multiple results should require selection")
@@ -163,7 +154,7 @@ func TestHongKongDayChartBeforeCurrencyConfirmation(t *testing.T) {
 			a.searchStocks()
 			detail := a.market.detail
 			if detail == nil || detail.stock.Code != "00700.HK" || !detail.needsCurrency() {
-				t.Fatal("Hong Kong code did not open the detail before Longbridge metadata")
+				t.Fatal("Hong Kong code did not open the detail before currency confirmation")
 			}
 			failure := errors.New("长桥连接失败")
 			detail.security.err, detail.quote.err = failure, failure
@@ -259,7 +250,7 @@ func stockDetailFixture(t *testing.T) *app {
 	}
 	t.Cleanup(func() { watch.Close() })
 	a := &app{ctx: t.Context(), market: marketPage{watch: watch}}
-	a.openStock(&a.market.stockBrowser, stock, nil)
+	a.openStock(&a.market.stockBrowser, stock)
 	d := a.market.detail
 	bars := sampleStockBars(now)
 	d.chartSlot().value = candleData(bars)
@@ -666,7 +657,7 @@ func TestFavoritesTabOpeningPriceAndChangeAtBothWindowSizes(t *testing.T) {
 	for i, stock := range stocks {
 		instruments[i] = stock.Instrument()
 	}
-	a.menuBar.mergeQuotes(instruments, []quoteResult{
+	mergeMenuQuoteFixtures(&a.menuBar, instruments, []quoteResult{
 		{quote: market.Quote{PreviousClose: 120_000, Open: 100_000, Last: market.MinuteQuote{Price: 112_500, At: now}}},
 		{quote: market.Quote{PreviousClose: 3_950_000, Open: 4_000_000, Last: market.MinuteQuote{Price: 4_100_000, At: now}}},
 		{quote: market.Quote{PreviousClose: 90_000, Open: 125_000, Last: market.MinuteQuote{Price: 100_000, At: now}}},
@@ -674,7 +665,7 @@ func TestFavoritesTabOpeningPriceAndChangeAtBothWindowSizes(t *testing.T) {
 		{quote: market.Quote{PreviousClose: 170_000, Open: 180_000, Last: market.MinuteQuote{Price: 190_000, At: oldTime}}},
 	})
 	// Simulate a partial refresh failure on 00700.HK while keeping today's quote.
-	a.menuBar.mergeQuotes(instruments, []quoteResult{
+	mergeMenuQuoteFixtures(&a.menuBar, instruments, []quoteResult{
 		{quote: market.Quote{PreviousClose: 120_000, Open: 100_000, Last: market.MinuteQuote{Price: 112_500, At: now}}},
 		{err: errors.New("长桥行情读取失败")},
 		{quote: market.Quote{PreviousClose: 90_000, Last: market.MinuteQuote{Price: 100_000, At: now}}},
@@ -779,7 +770,7 @@ func TestAddHoldingFromStockDetail(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := a.settings.saveRate(rate); err != nil {
+			if err := a.settings.saveFile(settingsFile{FeeRate: rate.String()}); err != nil {
 				t.Fatal(err)
 			}
 			ledger, err := portfolio.Open(filepath.Join(dir, "trades.json"))
@@ -997,6 +988,153 @@ func TestOpeningPricePercentAlertsAndRepeatingNotifications(t *testing.T) {
 	}
 }
 
+func TestPreviousClosePercentAlertsAndBaseSwitching(t *testing.T) {
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a := stockDetailFixture(t)
+			d := a.market.detail
+			notifier := newFakeAlertNotifier()
+			a.market.notifier = notifier
+			a.market.repeatEvery = 20 * time.Millisecond
+
+			view := ui.NewTester(a.view, size[0], size[1])
+			click := func(label string) {
+				t.Helper()
+				if err := view.Click(label); err != nil {
+					t.Fatalf("click %q: %v\n%q", label, err, view.Texts())
+				}
+			}
+			scrollModal := func(dy float32) {
+				if size[0] == minWindowWidth {
+					view.Scroll(float32(size[0])/2, float32(size[1])/2, 0, dy)
+				}
+			}
+			requireBase := func(selected string) {
+				t.Helper()
+				openRadio, openOK := view.AccessByRole(ui.RoleRadio, alertBaseOpenLabel)
+				prevRadio, prevOK := view.AccessByRole(ui.RoleRadio, alertBasePrevCloseLabel)
+				if !openOK || !prevOK ||
+					openRadio.Checked != (selected == alertBaseOpenLabel) ||
+					prevRadio.Checked != (selected == alertBasePrevCloseLabel) {
+					t.Fatalf("expected base %q selected at %v, got open=%v (%v) prev=%v (%v)",
+						selected, size, openRadio.Checked, openOK, prevRadio.Checked, prevOK)
+				}
+			}
+
+			// Default base is 开盘价.
+			click("提醒")
+			scrollModal(200)
+			requireBase(alertBaseOpenLabel)
+			if !view.HasText("较今开涨（%）") || !view.HasText("较今开跌（%）") {
+				t.Fatalf("default open labels missing at %v: %q", size, view.Texts())
+			}
+
+			// Switching to 昨收盘价 updates labels & validation errors; cancel discards draft base.
+			click(alertBasePrevCloseLabel)
+			requireBase(alertBasePrevCloseLabel)
+			if !view.HasText("较昨收涨（%）") || !view.HasText("较昨收跌（%）") {
+				t.Fatalf("previous-close labels missing at %v: %q", size, view.Texts())
+			}
+			d.openAlertInput[market.AlertBelow] = "100"
+			view.Frame()
+			click("保存")
+			if !d.editingAlerts || !strings.Contains(d.alertFormError, "较昨收跌的幅度须小于 100%") {
+				t.Fatalf("expected previous-close <100%% error, got %q", d.alertFormError)
+			}
+			click("取消")
+			if d.editingAlerts || a.market.watch.Entry("601288").PercentBase != market.AlertBaseOpen {
+				t.Fatal("cancel did not discard unsaved base switch")
+			}
+
+			// Save an open-base rule, trigger it, then switch base to 昨收盘价 and verify rearm + ack.
+			click("提醒")
+			scrollModal(200)
+			requireBase(alertBaseOpenLabel)
+			d.openAlertInput[market.AlertAbove] = "5"
+			view.Frame()
+			click("保存")
+			now := time.Date(2026, 11, 25, 14, 3, 0, 0, market.Beijing)
+			a.applyAlertQuotes([]market.Stock{d.stock}, []quoteResult{{
+				quote: market.Quote{Open: 100_000, Last: market.MinuteQuote{At: now, Price: 105_200}},
+			}}, now)
+			waitNext := func() recordedNotification {
+				t.Helper()
+				select {
+				case got := <-notifier.shown:
+					return got
+				case <-time.After(time.Second):
+					t.Fatal("timed out waiting for alert notification")
+					return recordedNotification{}
+				}
+			}
+			first := waitNext()
+			wantID := alertNotificationID("601288", market.AlertID{Kind: market.OpenPercentRule, Direction: market.AlertAbove})
+			if first.id != wantID {
+				t.Fatalf("unexpected open notification: %+v", first)
+			}
+
+			click("提醒")
+			scrollModal(200)
+			click(alertBasePrevCloseLabel)
+			view.Frame()
+			click("保存")
+			entry := a.market.watch.Entry("601288")
+			if d.editingAlerts || entry.PercentBase != market.AlertBasePreviousClose ||
+				entry.OpenRules[market.AlertAbove].Target != 50_000 ||
+				entry.OpenRules[market.AlertAbove].Hit != nil {
+				t.Fatalf("switching base did not save and rearm rule: %+v", entry)
+			}
+			if !notifier.wasClosed(wantID) || a.hasPendingAlert(wantID) {
+				t.Fatal("switching base did not stop pending notification")
+			}
+			for len(notifier.shown) > 0 {
+				<-notifier.shown
+			}
+
+			// Missing previous close warns without firing.
+			a.applyAlertQuotes([]market.Stock{d.stock}, []quoteResult{{
+				quote: market.Quote{Open: 100_000, Last: market.MinuteQuote{At: now, Price: 120_000}},
+			}}, now)
+			if a.market.alertError == nil || !strings.Contains(a.market.alertError.Error(), "暂无昨收盘价") {
+				t.Fatalf("missing previous-close warning not reported: %v", a.market.alertError)
+			}
+
+			// Quote with PreviousClose (even when Open == 0) triggers without warning and formats 昨收 copy.
+			a.applyAlertQuotes([]market.Stock{d.stock}, []quoteResult{{
+				quote: market.Quote{PreviousClose: 100_000, Last: market.MinuteQuote{At: now, Price: 105_200}},
+			}}, now)
+			if a.market.alertError != nil {
+				t.Fatalf("unexpected alertError with previous close available: %v", a.market.alertError)
+			}
+			prevNotif := waitNext()
+			if prevNotif.id != wantID || prevNotif.title != "农业银行 · 价格提醒" ||
+				!strings.Contains(prevNotif.body, "较昨收涨 5%（+5.20%）· 报价 10.52 元 · 昨收 10.00 元 · 14:03 北京时间") {
+				t.Fatalf("unexpected previous-close notification: %+v", prevNotif)
+			}
+			a.acknowledgeAlert(wantID)
+
+			// Reopen modal: restores 昨收盘价, shows triggered status, and toggling radio before saving stays safe.
+			click("提醒")
+			scrollModal(260)
+			requireBase(alertBasePrevCloseLabel)
+			if !view.HasText("已触发 · 11-25 14:03 · +5.20%（10.52 元）") {
+				t.Fatalf("missing triggered previous-close status at %v: %q", size, view.Texts())
+			}
+			click(alertBaseOpenLabel)
+			requireBase(alertBaseOpenLabel)
+
+			// Clearing all percentage rules resets PercentBase back to default AlertBaseOpen.
+			click(alertBasePrevCloseLabel)
+			d.openAlertInput = [2]string{}
+			view.Frame()
+			click("保存")
+			if got := a.market.watch.Entry("601288"); got.PercentBase != market.AlertBaseOpen {
+				t.Fatalf("clearing percentage rules did not reset percent base: %+v", got)
+			}
+		})
+	}
+}
+
 func TestStockDetailPersistenceAndRealtimeQuoteAtBothWindowSizes(t *testing.T) {
 	now := time.Now().In(market.Beijing).Truncate(time.Minute)
 	today := now.Format(time.DateOnly)
@@ -1006,7 +1144,7 @@ func TestStockDetailPersistenceAndRealtimeQuoteAtBothWindowSizes(t *testing.T) {
 	writer := &app{ctx: t.Context()}
 	writer.openDetailCacheAt(cacheDir)
 	stock := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH", Listed: "2010-07-15"}
-	writer.openStock(&writer.market.stockBrowser, stock, nil)
+	writer.openStock(&writer.market.stockBrowser, stock)
 	wd := writer.market.detail
 	vol, amt, turn, prev := 2.4e8, 1.89e9, 0.08, 7.83
 	wd.quote = marketRead[market.Quote]{
@@ -1086,7 +1224,7 @@ func TestStockDetailPersistenceAndRealtimeQuoteAtBothWindowSizes(t *testing.T) {
 			restarted := &app{ctx: t.Context(), market: marketPage{watch: watch}}
 			restarted.openDetailCacheAt(cacheDir)
 			// Open from Favorites with only Code+Exchange to verify cross-tab hydration of Name, Listed, and cached sections.
-			restarted.openStock(&restarted.favorites, market.Stock{Code: stock.Code, Exchange: stock.Exchange}, nil)
+			restarted.openStock(&restarted.favorites, market.Stock{Code: stock.Code, Exchange: stock.Exchange})
 			restarted.tab = favoritesTab
 			d := restarted.favorites.detail
 			view := ui.NewTester(restarted.view, size[0], size[1])

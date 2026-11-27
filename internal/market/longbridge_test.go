@@ -20,14 +20,13 @@ type marketTransport func(*http.Request) (*http.Response, error)
 
 func (f marketTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestLongbridgeHongKongQuoteAndHistory(t *testing.T) {
+func TestLongbridgeHongKongHistoryCalendarAndReport(t *testing.T) {
 	now := time.Date(2026, 11, 24, 15, 35, 0, 0, Beijing)
 	cfg, err := config.New(config.WithConfigKey("test-key", "test-secret", "test-token"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.HttpURL = "https://market.example"
-	failMinutes := false
 	cfg.Client = &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
 		var body []byte
 		if req.Body != nil {
@@ -39,11 +38,6 @@ func TestLongbridgeHongKongQuoteAndHistory(t *testing.T) {
 		}
 		var data string
 		switch req.URL.Path {
-		case "/v1/quote/ai/screener/search":
-			if !strings.Contains(string(body), `"market":"HK"`) {
-				t.Fatalf("unexpected catalog request: %s", body)
-			}
-			data = `{"total":1,"items":[{"symbol":"700.HK","name":"腾讯控股"}]}`
 		case "/v1/quote/financial-reports":
 			if req.URL.Query().Get("symbol") != "700.HK" {
 				t.Fatalf("unexpected report request: %s", req.URL)
@@ -55,22 +49,10 @@ func TestLongbridgeHongKongQuoteAndHistory(t *testing.T) {
 			if !strings.Contains(string(body), `"700.HK"`) {
 				t.Fatalf("expected the Longbridge symbol in %s, got %s", req.URL.Path, body)
 			}
-			switch req.URL.Path {
-			case "/quote/static-info":
-				data = `{"secu_static_info":[{"symbol":"700.HK","name_cn":"腾讯控股","currency":"HKD"}]}`
-			case "/quote/quotes":
-				data = fmt.Sprintf(`{"secu_quote":[{"symbol":"00700.HK","last_done":"432.125","prev_close":"430.000","open":"430.15","high":"435.50","low":"429.80","volume":"200","turnover":"86200","timestamp":"%d"}]}`, now.Unix())
-			case "/quote/intraday":
-				if failMinutes {
-					data = `{}`
-				} else {
-					data = fmt.Sprintf(`{"lines":[{"price":"431.8","avg_price":"431.7","timestamp":"%d"}]}`, now.Add(-time.Minute).Unix())
-				}
-			case "/quote/history-candlesticks":
-				data = fmt.Sprintf(`{"candlesticks":[{"open":"430.1","high":"432.2","low":"430.0","close":"431.8","volume":"200","turnover":"86200","timestamp":"%d"}]}`, now.Unix())
-			default:
+			if req.URL.Path != "/quote/history-candlesticks" {
 				t.Fatalf("unexpected Longbridge request %s", req.URL.Path)
 			}
+			data = fmt.Sprintf(`{"candlesticks":[{"open":"430.1","high":"432.2","low":"430.0","close":"431.8","volume":"200","turnover":"86200","timestamp":"%d"}]}`, now.Unix())
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
 			Body: io.NopCloser(strings.NewReader(`{"code":0,"data":` + data + "}"))}, nil
@@ -82,30 +64,11 @@ func TestLongbridgeHongKongQuoteAndHistory(t *testing.T) {
 	feed.bridge = func(context.Context, any, ...string) error {
 		return errors.New("finshare unavailable")
 	}
-	stock, err := feed.HongKongStock(t.Context(), "00700")
-	if err != nil || stock.Code != "00700.HK" || stock.Name != "腾讯控股" || stock.Currency != "HKD" {
-		t.Fatalf("Hong Kong reference data: %+v, %v", stock, err)
-	}
-	stocks, err := feed.HongKongStocks(t.Context())
-	if err != nil || len(stocks) != 1 || stocks[0].Code != stock.Code || stocks[0].Name != stock.Name {
-		t.Fatalf("Hong Kong catalog: %+v, %v", stocks, err)
-	}
-	latest, err := feed.LatestQuoteWithOpen(t.Context(), stock.Instrument())
-	if err != nil || latest.Open != 4_301_500 || latest.High != 4_355_000 || latest.Low != 4_298_000 ||
-		latest.Volume == nil || *latest.Volume != 200 || latest.Amount == nil || *latest.Amount != 86200 ||
-		latest.Latest().Price != 4_321_250 {
-		t.Fatalf("Hong Kong latest quote and day range: %+v, %v", latest, err)
-	}
-	value, err := feed.Intraday(t.Context(), stock.Instrument())
-	if err != nil || value.Latest().Price != 4_321_250 || value.PreviousClose != 4_300_000 ||
-		!value.Latest().At.Equal(now) || len(value.Minutes) != 1 || value.Minutes[0].Average != 4_317_000 {
-		t.Fatalf("Hong Kong quote: %+v, %v", value, err)
-	}
-	failMinutes = true
-	value, err = feed.Intraday(t.Context(), stock.Instrument())
-	if err != nil || value.MinuteError == nil || value.Latest().Price != 4_321_250 {
-		t.Fatalf("a missing chart should preserve the current quote: %+v, %v", value, err)
-	}
+	feed.httpClient = &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("Tencent five-minute history should not be requested: %s", req.URL)
+		return nil, nil
+	})}
+	stock := StockByCode("00700")
 	bars, err := feed.Series(t.Context(), stock.Code, FiveMinutes, Unadjusted, now, now)
 	if err != nil || len(bars) != 1 || !bars[0].At.Equal(now.Add(5*time.Minute)) || bars[0].Close != 431.8 {
 		t.Fatalf("Hong Kong candles: %+v, %v", bars, err)

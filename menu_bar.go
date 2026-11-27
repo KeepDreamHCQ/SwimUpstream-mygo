@@ -28,13 +28,16 @@ type menuBarPreferences struct {
 }
 
 type menuBar struct {
+	tray            *mygo.Tray
 	panel           *mygo.Window
 	preferences     menuBarPreferences
 	preferenceError error
+	status          statusBarSettings
+	statusRender    statusBarRender
+	statusTip       string
 
-	quotes       map[market.Instrument]quoteResult
-	refreshing   bool
-	refreshAgain bool
+	quotes     map[market.Instrument]quoteResult
+	refreshing bool
 }
 
 func (a *app) menuBarPreferencesPath() (string, error) {
@@ -86,7 +89,7 @@ func (a *app) installMenuBar() {
 		return
 	}
 	tray, err := mygo.NewTray(mygo.TrayOptions{
-		ID: "adata-overview", Icon: menuBarIcon, IconIsTemplate: true, ToolTip: "aData 行情概览",
+		ID: "adata-overview", Icon: menuBarIcon, IconIsTemplate: true, ToolTip: menuBarToolTip,
 	})
 	if err != nil {
 		log.Printf("无法创建菜单栏图标 · %v", err)
@@ -95,8 +98,24 @@ func (a *app) installMenuBar() {
 	if err := a.loadMenuBarPreferences(); err != nil {
 		a.menuBar.preferenceError = fmt.Errorf("无法读取列表展开状态 · %w", err)
 	}
+	m := &a.menuBar
+	m.tray, m.statusTip = tray, menuBarToolTip
+	file, err := a.settings.readFile()
+	if err == nil {
+		err = file.StatusBar.validate()
+	}
+	if err != nil {
+		log.Printf("无法读取状态栏设置 · %v", err)
+	} else {
+		m.status = file.StatusBar
+		m.updateStatusItem()
+	}
 	tray.OnClick(func() { a.toggleMenuBar(tray) })
-	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
+	tray.OnAppearanceChange(func() { m.updateStatusItem() })
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		tray.Destroy()
+		m.tray = nil
+	})
 
 	quitting := false
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true })
@@ -132,10 +151,12 @@ func (a *app) resetMainOverlays() {
 	a.settings.open = false
 	a.settings.stopRecognition()
 	a.portfolio.editing = false
+	a.portfolio.form.resetSearch("")
 	a.portfolio.confirmDelete = false
-	for _, d := range []*stockDetail{a.market.detail, a.favorites.detail, a.portfolio.positions.detail} {
-		if d != nil {
-			d.editingAlerts = false
+	for _, b := range []*stockBrowser{&a.market.stockBrowser, &a.favorites, &a.portfolio.positions} {
+		b.alerts.editingAlerts = false
+		if b.detail != nil {
+			b.detail.editingAlerts = false
 		}
 	}
 }
@@ -163,7 +184,7 @@ func (a *app) openHoldingFromMenuBar(row portfolio.Row) *stockDetail {
 		return r.Instrument == row.Instrument
 	})
 	p.positions.table.Selected = &p.positions.selected
-	a.openStock(&p.positions, p.rowStock(row), nil)
+	a.openStock(&p.positions, p.rowStock(row))
 	a.showMainWindow()
 	return p.positions.detail
 }
@@ -173,7 +194,7 @@ func (a *app) openFavoriteFromMenuBar(stock market.Stock, index int) *stockDetai
 	a.tab = favoritesTab
 	a.favorites.selected = index
 	a.favorites.table.Selected = &a.favorites.selected
-	a.openStock(&a.favorites, stock, nil)
+	a.openStock(&a.favorites, stock)
 	a.showMainWindow()
 	return a.favorites.detail
 }
@@ -193,7 +214,7 @@ func (a *app) openTradeFromMenuBar(instrument market.Instrument, name string) {
 	p.revalue(time.Now())
 	if p.ledgerError == "" {
 		p.editTrade(portfolio.Trade{Instrument: instrument, Name: name, Side: portfolio.Buy})
-		a.withCatalog(nil)
+		a.loadLocalStocks()
 	}
 	a.showMainWindow()
 }
@@ -247,71 +268,9 @@ func (m *menuBar) invalidate() {
 
 func (a *app) refreshFavoritesAndPortfolio() {
 	a.openWatch()
-	a.refreshPortfolio()
-	a.refreshFavoriteQuotes()
-	a.window.Invalidate()
+	a.refreshListQuotes(holdingQuotes | favoriteQuotes | statusBarQuotes)
 }
 
 func (a *app) refreshFavoriteQuotes() {
-	m := &a.menuBar
-	defer m.invalidate()
-	if a.market.watch == nil {
-		return
-	}
-	if m.refreshing {
-		m.refreshAgain = true
-		return
-	}
-	favorites := a.market.watch.Favorites()
-	if len(favorites) == 0 {
-		m.quotes = nil
-		return
-	}
-	if a.window == nil {
-		return
-	}
-	instruments := make([]market.Instrument, 0, len(favorites))
-	seen := make(map[market.Instrument]bool, len(favorites))
-	for _, stock := range favorites {
-		instrument := stock.Instrument()
-		if !seen[instrument] {
-			seen[instrument] = true
-			instruments = append(instruments, instrument)
-		}
-	}
-	m.refreshing = true
-	go func() {
-		results := fetchQuotes(a.ctx, instruments, a.data.LatestQuoteWithOpen)
-		if a.ctx.Err() != nil {
-			return
-		}
-		a.window.Update(func() {
-			if a.ctx.Err() != nil {
-				return
-			}
-			m.refreshing = false
-			m.mergeQuotes(instruments, results)
-			if m.refreshAgain {
-				m.refreshAgain = false
-				a.refreshFavoriteQuotes()
-			}
-			m.invalidate()
-		})
-	}()
-}
-
-func (m *menuBar) mergeQuotes(instruments []market.Instrument, results []quoteResult) {
-	quotes := make(map[market.Instrument]quoteResult, len(instruments))
-	for i, instrument := range instruments {
-		result := results[i]
-		previous := m.quotes[instrument].quote
-		at, previousAt := result.quote.Latest().At, previous.Latest().At
-		if result.err != nil || at.Before(previousAt) {
-			result.quote = previous
-		} else if result.quote.Open <= 0 {
-			result.quote.Open = previous.OpeningPriceOn(at)
-		}
-		quotes[instrument] = result
-	}
-	m.quotes = quotes
+	a.refreshListQuotes(favoriteQuotes)
 }

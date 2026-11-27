@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -55,10 +54,7 @@ type stockDetail struct {
 	candleZoom candleZoom
 	cursor     int
 
-	editingAlerts  bool
-	alertInput     [2]string
-	openAlertInput [2]string
-	alertFormError string
+	priceAlertEditor
 }
 
 func newStockDetail(stock market.Stock) *stockDetail {
@@ -123,8 +119,7 @@ func (a *app) loadStockQuote(d *stockDetail, force, withMinutes, raw bool) {
 	if !force && !d.quote.at.IsZero() && !needMinutes {
 		return
 	}
-	instrument, previous := d.stock.Instrument(), d.quote.value.Latest().At
-	previousMinutes := d.quote.value.Minutes
+	instrument, previousQuote := d.stock.Instrument(), d.quote.value
 	readMarket(a, d.scope, &d.quote, func(ctx context.Context) (market.Quote, error) {
 		var quote market.Quote
 		var err error
@@ -133,18 +128,18 @@ func (a *app) loadStockQuote(d *stockDetail, force, withMinutes, raw bool) {
 		} else {
 			quote, err = a.data.LatestQuote(ctx, instrument)
 		}
-		if err == nil && quote.Latest().At.Before(previous) {
-			err = errors.New("返回的分时早于已保存报价")
+		if err != nil {
+			return quote, err
 		}
-		if len(quote.Minutes) == 0 && len(previousMinutes) > 0 &&
-			(quote.MinuteError != nil || !withMinutes) &&
-			(quote.Latest().At.IsZero() || previousMinutes[len(previousMinutes)-1].At.In(market.Beijing).Format(time.DateOnly) == quote.Latest().At.In(market.Beijing).Format(time.DateOnly)) {
-			quote.Minutes = previousMinutes
-		}
-		return quote, err
+		merged, _ := mergeQuote(previousQuote, quote)
+		return merged, nil
 	}, func() {
 		if d.quote.err == nil {
+			if known := a.knownQuote(d.stock.Instrument(), d); known.Latest().Price > 0 {
+				d.quote.value, _ = mergeQuote(known, d.quote.value)
+			}
 			a.recordRealtimeQuote(d)
+			a.syncQuote(d.stock.Instrument(), d.quote.value, d.quote.at, d)
 		}
 		if (d.quote.err != nil || d.quote.value.High <= 0 || d.quote.value.Low <= 0) && (raw || len(d.raw.value) == 0) {
 			a.loadStockRaw(d)
@@ -545,7 +540,7 @@ func (a *app) stockDetailView(c *ui.Context, p *stockBrowser) {
 			}
 		})
 		if d.editingAlerts {
-			a.editPriceAlerts(c, d)
+			a.editPriceAlerts(c, d.stock, &d.priceAlertEditor)
 		} else if a.tradeEditor(c) {
 			d.notice = "已保存成交"
 		}

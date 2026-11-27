@@ -1,6 +1,10 @@
 package main
 
-import "github.com/egoist/mygo/ui"
+import (
+	"image/color"
+
+	"github.com/egoist/mygo/ui"
+)
 
 const (
 	windowWidth, windowHeight       = 1040, 700
@@ -32,13 +36,17 @@ type screenTheme struct {
 }
 
 var (
-	marketTheme    = makeScreenTheme("#222B48", marketBase, "#282E46", "#242838", "#A9C7F2")
-	portfolioTheme = makeScreenTheme("#433414", portfolioBase, "#42361E", "#342C20", "#E3BD88")
-	gainColor      = ui.Hex("#FF706A")
-	lossColor      = ui.Hex("#52C581")
-	chartMAColors  = [...]ui.Color{ui.Hex("#FFB45C"), ui.Hex("#C8A4FF"), ui.Hex("#72A9FF"), ui.Hex("#D5DFF5")}
-	chartPriceLine = ui.Hex("#A9C7F2")
-	chartBandColor = ui.Hex("#88D8D1")
+	marketTheme            = makeScreenTheme("#222B48", marketBase, "#282E46", "#242838", "#A9C7F2")
+	portfolioTheme         = makeScreenTheme("#433414", portfolioBase, "#42361E", "#342C20", "#E3BD88")
+	gainColor              = ui.Hex("#FF706A")
+	lossColor              = ui.Hex("#52C581")
+	statusGainFill         = color.RGBA{R: 0xD9, G: 0x38, B: 0x3A, A: 0xFF}
+	statusLossFill         = color.RGBA{R: 0x18, G: 0x82, B: 0x50, A: 0xFF}
+	statusDarkNeutralFill  = color.RGBA{R: 0x3E, G: 0x43, B: 0x52, A: 0xFF}
+	statusLightNeutralFill = color.RGBA{R: 0x52, G: 0x58, B: 0x66, A: 0xFF}
+	chartMAColors          = [...]ui.Color{ui.Hex("#FFB45C"), ui.Hex("#C8A4FF"), ui.Hex("#72A9FF"), ui.Hex("#D5DFF5")}
+	chartPriceLine         = ui.Hex("#A9C7F2")
+	chartBandColor         = ui.Hex("#88D8D1")
 )
 
 func (a *app) screenTheme() screenTheme {

@@ -5,6 +5,7 @@ import math
 import os
 import re
 import sys
+import time
 from contextlib import redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, DecimalException, ROUND_HALF_UP
@@ -48,10 +49,15 @@ def finshare_security(code):
 def configure_finshare():
     from finshare.config.settings import config
 
-    config.data_source.timeout = 4
-    config.data_source.request_timeout = 4
+    config.data_source.timeout = 3
+    config.data_source.request_timeout = 3
     config.data_source.retry_times = 1
     config.data_source.request_interval = 0
+
+
+def _is_future_same_day(at):
+    now = datetime.now(BEIJING)
+    return at.date() == now.date() and at - now > timedelta(minutes=2)
 
 
 def number(value):
@@ -364,6 +370,8 @@ def _em_snapshot(code, kind):
     if price <= 0 or ts is None or ts <= 0:
         return None
     at = datetime.fromtimestamp(int(ts), BEIJING)
+    if _is_future_same_day(at):
+        return None
     high = scaled_price_units(data.get("f44"), decimals)
     low = scaled_price_units(data.get("f45"), decimals)
     if high > 0 and low > 0 and high < low:
@@ -401,6 +409,8 @@ def _sina_snapshot(code):
     try:
         at = datetime.strptime(f"{parts[30]} {parts[31]}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=BEIJING)
     except ValueError:
+        return None
+    if _is_future_same_day(at):
         return None
     price = price_units(snap.last_price)
     if price <= 0:
@@ -447,7 +457,7 @@ def _em_intraday_minutes(code, expected_day=None):
                     break
                 except ValueError:
                     continue
-            if at is None:
+            if at is None or _is_future_same_day(at):
                 continue
             price = price_units(parts[2])
             if price <= 0:
@@ -464,6 +474,8 @@ def _em_intraday_minutes(code, expected_day=None):
             try:
                 at = datetime.strptime(str(row.trade_time), "%Y%m%d%H%M%S").replace(tzinfo=BEIJING)
             except ValueError:
+                continue
+            if _is_future_same_day(at):
                 continue
             price = price_units(row.close)
             if price <= 0:
@@ -494,41 +506,55 @@ def _em_intraday_minutes(code, expected_day=None):
 
 
 def finshare_quote(args):
+    started = time.monotonic()
     quote = None
-    for reader in (
+    em_failed = False
+    for idx, reader in enumerate((
         lambda: _em_snapshot(args.code, args.kind),
         lambda: _sina_snapshot(args.code),
-    ):
+    )):
         try:
             quote = reader()
             if quote:
                 break
         except Exception as exc:
             print(f"FinShare 快照读取失败: {exc}", file=sys.stderr)
+        if idx == 0:
+            em_failed = True
 
     minutes = []
     minute_error = ""
     if args.minutes or quote is None:
-        expected_day = datetime.fromisoformat(quote["last"]["at"]).date() if quote else None
-        try:
-            minutes, prev_close = _em_intraday_minutes(args.code, expected_day=expected_day)
-        except Exception as exc:
-            print(f"FinShare 分时读取失败: {exc}", file=sys.stderr)
-            minutes, prev_close = [], 0
-        if not minutes:
-            minute_error = "FinShare 未返回有效分时" if args.minutes else ""
-        elif quote is None:
-            quote = {
-                "previous_close": prev_close,
-                "open": 0,
-                "high": 0,
-                "low": 0,
-                "volume": None,
-                "amount": None,
-                "last": minutes[-1],
-            }
-        elif quote["previous_close"] <= 0 and prev_close > 0:
-            quote["previous_close"] = prev_close
+        elapsed = time.monotonic() - started
+        if quote is not None and (elapsed >= 3.5 or (em_failed and elapsed >= 2.0)):
+            # Preserve the valid Sina snapshot instead of risking Go's FinShare timeout on a slow EastMoney minute call.
+            minute_error = "FinShare 未返回有效分时"
+        else:
+            expected_day = datetime.fromisoformat(quote["last"]["at"]).date() if quote else None
+            try:
+                minutes, prev_close = _em_intraday_minutes(args.code, expected_day=expected_day)
+            except Exception as exc:
+                print(f"FinShare 分时读取失败: {exc}", file=sys.stderr)
+                minutes, prev_close = [], 0
+            if not minutes:
+                minute_error = "FinShare 未返回有效分时" if args.minutes else ""
+            elif quote is None:
+                last = dict(minutes[-1])
+                now = datetime.now(BEIJING).replace(microsecond=0)
+                last_at = datetime.fromisoformat(last["at"])
+                if last_at > now and (last_at - now) <= timedelta(minutes=2):
+                    last["at"] = now.isoformat(timespec="seconds")
+                quote = {
+                    "previous_close": prev_close,
+                    "open": 0,
+                    "high": 0,
+                    "low": 0,
+                    "volume": None,
+                    "amount": None,
+                    "last": last,
+                }
+            elif quote["previous_close"] <= 0 and prev_close > 0:
+                quote["previous_close"] = prev_close
     if not args.minutes:
         minutes, minute_error = [], ""
 
@@ -1043,7 +1069,7 @@ def normalize_intraday(bars):
             price = price_units(row.price)
         except (DecimalException, TypeError, ValueError):
             continue
-        if price > 0:
+        if price > 0 and not _is_future_same_day(at):
             points[at] = (price, row.price, row.change, price_units(row.avg_price))
     if not points:
         raise ValueError("分时数据缺少有效价格或时间")

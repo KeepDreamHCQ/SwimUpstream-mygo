@@ -29,14 +29,14 @@ func TestMarketStatesAtBothWindowSizes(t *testing.T) {
 
 	pending, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	a.market.catalog.pending = pending
+	a.market.search.pending = pending
 	view.Frame()
 	button, ok = view.AccessByRole(ui.RoleButton, query)
-	if !ok || !button.Disabled || !view.HasText("正在读取股票名单…") {
+	if !ok || !button.Disabled || !view.HasText("正在搜索证券…") {
 		t.Fatalf("missing loading feedback or disabled action: %q", view.Texts())
 	}
 
-	a.market.catalog.pending = nil
+	a.market.search.pending = nil
 	a.market.err = errors.New("行情查询超时，请重试")
 	view.Frame()
 	button, ok = view.AccessByRole(ui.RoleButton, query)
@@ -63,7 +63,7 @@ func TestHongKongDetailAtBothWindowSizes(t *testing.T) {
 	defer watch.Close()
 	a := &app{ctx: t.Context(), market: marketPage{watch: watch}}
 	stock := market.Stock{Code: "00700.HK", Exchange: "HK", Currency: "HKD", Name: "腾讯控股"}
-	a.openStock(&a.market.stockBrowser, stock, nil)
+	a.openStock(&a.market.stockBrowser, stock)
 	detail := a.market.detail
 	detail.period = intradayChart
 	at := time.Date(2026, 11, 24, 15, 42, 0, 0, market.Beijing)

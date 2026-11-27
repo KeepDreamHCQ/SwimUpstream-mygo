@@ -8,16 +8,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
-
-	"adata/internal/localfile"
 )
 
-const StockCatalogMaxAge = 24 * time.Hour
-
 type stockCatalogCache struct {
-	UpdatedAt time.Time `json:"updated_at"`
-	Stocks    []Stock   `json:"stocks"`
+	Stocks []Stock `json:"stocks"`
 }
 
 func stockCatalogPath() (string, error) {
@@ -41,45 +35,6 @@ func LocalStocks(ctx context.Context) ([]Stock, error) {
 		err = errors.New("没有可用的 A 股名单")
 	}
 	return nil, err
-}
-
-// RefreshStockCatalog fetches at most one update and keeps entries missing from partial responses.
-func RefreshStockCatalog(ctx context.Context, current []Stock) ([]Stock, time.Time, error) {
-	path, err := stockCatalogPath()
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	return refreshStockCatalog(ctx, path, current, finShareStocks)
-}
-
-func refreshStockCatalog(ctx context.Context, path string, current []Stock, load func(context.Context) ([]Stock, error)) ([]Stock, time.Time, error) {
-	cached := readStockCatalog(path)
-	if age := time.Since(cached.UpdatedAt); len(cached.Stocks) != 0 && age >= 0 && age < StockCatalogMaxAge {
-		return mergeStockCatalog(current, cached.Stocks), cached.UpdatedAt.Add(StockCatalogMaxAge), nil
-	}
-	rows, err := load(ctx)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	rows = mergeStockCatalog(nil, rows)
-	if len(rows) == 0 {
-		return nil, time.Time{}, errors.New("FinShare 未返回有效 A 股名单")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, time.Time{}, err
-	}
-	cached = stockCatalogCache{UpdatedAt: time.Now(), Stocks: mergeStockCatalog(cached.Stocks, rows)}
-	data, err := json.Marshal(cached)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, time.Time{}, err
-	}
-	if err := localfile.Write(path, data); err != nil {
-		return nil, time.Time{}, err
-	}
-	return mergeStockCatalog(current, cached.Stocks), cached.UpdatedAt.Add(StockCatalogMaxAge), nil
 }
 
 func readStockCatalog(path string) stockCatalogCache {
@@ -118,29 +73,4 @@ func mergeStockCatalog(base, updates []Stock) []Stock {
 	}
 	slices.SortFunc(merged, func(a, b Stock) int { return strings.Compare(a.Code, b.Code) })
 	return merged
-}
-
-func finShareStocks(ctx context.Context) ([]Stock, error) {
-	var rows []struct {
-		Code   string `json:"code"`
-		Name   string `json:"name"`
-		Market int    `json:"market"`
-	}
-	if err := run(ctx, &rows, "finshare-stocks"); err != nil {
-		return nil, err
-	}
-	var stocks []Stock
-	for _, row := range rows {
-		stock := StockByCode(row.Code)
-		marketID := 0
-		if stock.Exchange == "SH" {
-			marketID = 1
-		}
-		if stock.Code == "" || stock.Code != row.Code || stock.Exchange == "HK" || row.Market != marketID {
-			continue
-		}
-		stock.Name = row.Name
-		stocks = append(stocks, stock)
-	}
-	return stocks, nil
 }

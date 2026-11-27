@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"adata/internal/localfile"
+	"adata/internal/market"
 	"adata/internal/portfolio"
 	"adata/internal/statement"
 	"github.com/egoist/mygo"
@@ -24,12 +27,14 @@ type appSettings struct {
 	rate      string
 	notice    string
 	formError string
+	statusBar statusBarSettings
 	pending   context.Context
 	cancelOCR context.CancelFunc
 }
 
 type settingsFile struct {
-	FeeRate string `json:"service_fee_rate_percent"`
+	FeeRate   string            `json:"service_fee_rate_percent"`
+	StatusBar statusBarSettings `json:"status_bar,omitzero"`
 }
 
 func (s *appSettings) filePath() (string, error) {
@@ -43,26 +48,34 @@ func (s *appSettings) filePath() (string, error) {
 	return filepath.Join(dir, "aData", "settings.json"), nil
 }
 
-func (s *appSettings) readRate() (portfolio.FeeRate, error) {
+func (s *appSettings) readFile() (settingsFile, error) {
 	path, err := s.filePath()
 	if err != nil {
-		return 0, err
+		return settingsFile{}, err
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+		return settingsFile{FeeRate: "0"}, nil
 	}
 	if err != nil {
-		return 0, err
+		return settingsFile{}, err
 	}
 	var file settingsFile
 	if err := json.Unmarshal(data, &file); err != nil {
+		return settingsFile{}, err
+	}
+	return file, nil
+}
+
+func (s *appSettings) readRate() (portfolio.FeeRate, error) {
+	file, err := s.readFile()
+	if err != nil {
 		return 0, err
 	}
 	return portfolio.ParseFeeRate(file.FeeRate)
 }
 
-func (s *appSettings) saveRate(rate portfolio.FeeRate) error {
+func (s *appSettings) saveFile(file settingsFile) error {
 	path, err := s.filePath()
 	if err != nil {
 		return err
@@ -70,7 +83,7 @@ func (s *appSettings) saveRate(rate portfolio.FeeRate) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	data, err := json.Marshal(settingsFile{FeeRate: rate.String()})
+	data, err := json.Marshal(file)
 	if err != nil {
 		return err
 	}
@@ -80,12 +93,42 @@ func (s *appSettings) saveRate(rate portfolio.FeeRate) error {
 func (a *app) openSettings() {
 	s := &a.settings
 	s.open, s.rate, s.notice, s.formError = true, "", "", ""
-	rate, err := s.readRate()
+	s.statusBar = a.menuBar.status
+	file, err := s.readFile()
+	if err != nil {
+		s.formError = "无法读取设置 · " + err.Error()
+		return
+	}
+	if err := file.StatusBar.validate(); err != nil {
+		s.formError = "无法读取状态栏设置 · " + err.Error()
+	} else {
+		s.statusBar = file.StatusBar
+	}
+	rate, err := portfolio.ParseFeeRate(file.FeeRate)
 	if err != nil {
 		s.formError = "无法读取服务费率 · " + err.Error()
 		return
 	}
 	s.rate = rate.String()
+}
+
+func (a *app) saveSettings() {
+	s := &a.settings
+	rate, err := portfolio.ParseFeeRate(s.rate)
+	if err != nil {
+		s.formError = err.Error()
+		return
+	}
+	if err := s.statusBar.validate(); err != nil {
+		s.formError = err.Error()
+		return
+	}
+	if err := s.saveFile(settingsFile{FeeRate: rate.String(), StatusBar: s.statusBar}); err != nil {
+		s.formError = "无法保存设置 · " + err.Error()
+		return
+	}
+	s.open = false
+	a.setStatusBarSettings(s.statusBar)
 }
 
 func (a *app) settingsView(c *ui.Context) {
@@ -117,13 +160,14 @@ func (a *app) settingsView(c *ui.Context) {
 				if s.formError != "" {
 					errorLabel(c, s.formError)
 				}
+				a.statusBarSettingsFields(c, busy)
 				switch {
 				case a.dataError != nil:
 					errorLabel(c, a.dataError.Error())
 				case a.data.HasLongbridge():
-					statusLabel(c, "长桥行情已配置")
+					statusLabel(c, "长桥已配置，用于港股日历、财报和部分 K 线").Wrap()
 				default:
-					statusLabel(c, "港股简称搜索、币种与财报需配置长桥 OpenAPI").Wrap()
+					statusLabel(c, "港股日历和财报可配置长桥 OpenAPI").Wrap()
 				}
 			})
 			ui.Row(c).Justify(ui.End).Gap(spaceSM).Children(func() {
@@ -131,14 +175,7 @@ func (a *app) settingsView(c *ui.Context) {
 					s.open = false
 				}
 				if primaryAction(c, "保存").Disabled(busy).Clicked() {
-					rate, err := portfolio.ParseFeeRate(s.rate)
-					if err != nil {
-						s.formError = err.Error()
-					} else if err := s.saveRate(rate); err != nil {
-						s.formError = "无法保存设置 · " + err.Error()
-					} else {
-						s.open = false
-					}
+					a.saveSettings()
 				}
 			})
 		})
@@ -146,6 +183,82 @@ func (a *app) settingsView(c *ui.Context) {
 	if !s.open {
 		s.stopRecognition()
 	}
+}
+
+const (
+	statusBarLabel       = "状态栏图标"
+	statusBarIconLabel   = "原图标"
+	statusBarPricesLabel = "股票价格"
+	statusBarNoStock     = "不显示"
+)
+
+func (a *app) statusBarSettingsFields(c *ui.Context, busy bool) {
+	s := &a.settings
+	draft := &s.statusBar
+	ui.Field(c, statusBarLabel, func() {
+		ui.RadioGroup(c, func() {
+			icon := ui.Radio(c, &draft.ShowPrices, false, statusBarIconLabel).MinHeight(fieldHeight).Disabled(busy)
+			prices := ui.Radio(c, &draft.ShowPrices, true, statusBarPricesLabel).MinHeight(fieldHeight).Disabled(busy)
+			if icon.Changed() || prices.Changed() {
+				s.formError = ""
+			}
+		}).Row().Gap(spaceMD).Label(statusBarLabel)
+	})
+	if !draft.ShowPrices {
+		return
+	}
+	choices := a.statusBarStockChoices()
+	ui.Row(c).FillWidth().Gap(spaceSM).Children(func() {
+		for i, label := range [2]string{"第一只股票", "第二只股票（选填）"} {
+			stock := &draft.Stocks[i]
+			ui.Field(c, label, func() {
+				value := statusBarNoStock
+				if stock.Code != "" {
+					value = (tradeSecurity{stock.Instrument(), stock.Name}).label()
+				}
+				ui.PopoverMenuButton(c, value, func(m *ui.Menu) {
+					m.MaxWidth(280)
+					if m.Item(statusBarNoStock).Radio(stock.Code == "").Chosen() {
+						*stock = market.Stock{}
+						s.formError = ""
+					}
+					for _, option := range choices {
+						if option.Code == draft.Stocks[1-i].Code {
+							continue
+						}
+						label := (tradeSecurity{option.Instrument(), option.Name}).label()
+						if m.Item(label).ID(option.Code).Radio(option.Code == stock.Code).Tooltip(label).Chosen() {
+							*stock = option
+							s.formError = ""
+						}
+					}
+				}, ui.PopoverMenuButtonOptions{
+					Panel: func(panel ui.Element) { panel.MaxHeight(5 * fieldHeight) },
+				}).Label(label).Value(value).MinHeight(fieldHeight).FillWidth().Disabled(busy)
+			}).Grow(1).Basis(0).MinWidth(0)
+		}
+	})
+	if len(choices) == 0 && draft.Stocks[0].Code == "" && draft.Stocks[1].Code == "" {
+		statusLabel(c, "暂无持仓或自选股票")
+	}
+}
+
+func (a *app) statusBarStockChoices() []market.Stock {
+	locals := a.localTradeSecurities()
+	choices := make([]market.Stock, 0, len(locals))
+	for _, code := range slices.Sorted(maps.Keys(locals)) {
+		stock := market.SecurityByCode(code)
+		if stock.Code == "" {
+			continue
+		}
+		security := locals[code]
+		if stock.Exchange == "HK" {
+			stock.Currency = security.Currency
+		}
+		stock.Name = a.portfolio.instrumentName(stock.Instrument(), security.name)
+		choices = append(choices, stock)
+	}
+	return choices
 }
 
 func (s *appSettings) stopRecognition() {

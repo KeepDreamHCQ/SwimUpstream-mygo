@@ -3,6 +3,8 @@ package market
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -107,10 +109,11 @@ func ValidCurrency(currency string) bool {
 }
 
 type MinuteQuote struct {
-	At      time.Time `json:"at"`
-	Price   int64     `json:"price"`
-	Average int64     `json:"average"`
-	Open    int64     `json:"open,omitempty"`
+	At            time.Time `json:"at"`
+	Price         int64     `json:"price"`
+	Average       int64     `json:"average"`
+	Open          int64     `json:"open,omitempty"`
+	PreviousClose int64     `json:"previous_close,omitempty"`
 }
 
 type Quote struct {
@@ -123,7 +126,21 @@ type Quote struct {
 	Minutes       []MinuteQuote `json:"minutes"`
 	Last          MinuteQuote   `json:"-"`
 	Source        string        `json:"-"`
+	Currency      string        `json:"-"` // Trading currency returned by the Hong Kong quote provider.
 	MinuteError   error         `json:"-"`
+}
+
+var ErrQuoteCurrency = errors.New("港股报价币种与记录不一致或暂不可用")
+
+func (q Quote) MatchesCurrency(instrument Instrument) bool {
+	return instrument.Currency == "" || q.Currency == instrument.Currency
+}
+
+func (q Quote) validateSnapshot() error {
+	if q.Last.Price <= 0 || q.Last.At.IsZero() {
+		return fmt.Errorf("%s未返回有效报价", q.Source)
+	}
+	return nil
 }
 
 func (q Quote) Latest() MinuteQuote {
@@ -143,39 +160,87 @@ func (q Quote) OpeningPriceOn(day time.Time) int64 {
 
 const FinShareSource = "FinShare"
 
-func (d Data) finShareQuote(ctx context.Context, instrument Instrument, withMinutes bool) (Quote, error) {
-	minutesFlag := "0"
-	if withMinutes {
-		minutesFlag = "1"
+func (d Data) Intraday(ctx context.Context, instrument Instrument) (Quote, error) {
+	return d.readQuote(ctx, instrument, true)
+}
+
+func (d Data) IntradayWithOpen(ctx context.Context, instrument Instrument) (Quote, error) {
+	return d.quoteWithOpen(ctx, instrument, true)
+}
+
+func (d Data) LatestQuote(ctx context.Context, instrument Instrument) (Quote, error) {
+	return d.readQuote(ctx, instrument, false)
+}
+
+func (d Data) AlertQuote(ctx context.Context, instrument Instrument) (Quote, error) {
+	return d.LatestQuote(ctx, instrument)
+}
+
+func (d Data) LatestQuoteWithOpen(ctx context.Context, instrument Instrument) (Quote, error) {
+	return d.quoteWithOpen(ctx, instrument, false)
+}
+
+func (d Data) quoteWithOpen(ctx context.Context, instrument Instrument, withMinutes bool) (Quote, error) {
+	ctx, cancel := context.WithTimeout(ctx, ReadTimeout)
+	defer cancel()
+	quote, err := d.readQuote(ctx, instrument, withMinutes)
+	if err != nil || quote.Open > 0 {
+		return quote, err
 	}
-	var payload struct {
-		Quote
-		Last        MinuteQuote `json:"last"`
-		MinuteError string      `json:"minute_error"`
+	at := quote.Latest().At
+	if at.In(Beijing).Format(time.DateOnly) == time.Now().In(Beijing).Format(time.DateOnly) {
+		// A failed supplemental request still leaves the latest quote usable.
+		readCtx, done := context.WithTimeout(ctx, publicReadTimeout)
+		defer done()
+		if open, err := d.OpeningPrice(readCtx, instrument, at); err == nil {
+			quote.Open = open
+		}
 	}
-	if err := d.runBridge(ctx, &payload, "finshare-quote", string(instrument.Kind), instrument.Code, minutesFlag); err != nil {
-		return Quote{}, err
-	}
-	quote := payload.Quote
-	quote.Last = payload.Last
-	if payload.MinuteError != "" {
-		quote.MinuteError = errors.New(payload.MinuteError)
-	}
-	if quote.Latest().Price <= 0 || quote.Latest().At.IsZero() {
-		return Quote{}, errors.New("FinShare 未返回有效报价")
-	}
-	quote.Source = FinShareSource
 	return quote, nil
 }
 
-func (d Data) adataIntraday(ctx context.Context, instrument Instrument) (Quote, error) {
-	var quote Quote
-	if err := d.runBridge(ctx, &quote, "intraday", string(instrument.Kind), instrument.Code); err != nil {
+// OpeningPrice reads the unadjusted opening price on the given Beijing trade date.
+func (d Data) OpeningPrice(ctx context.Context, instrument Instrument, day time.Time) (int64, error) {
+	if err := instrument.Validate(); err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	bars, err := d.Series(ctx, instrument.Code, Day, Unadjusted, day, day)
+	if err != nil {
+		return 0, err
+	}
+	date := day.In(Beijing).Format(time.DateOnly)
+	for _, bar := range bars {
+		if bar.At.In(Beijing).Format(time.DateOnly) == date {
+			if open := priceUnits(strconv.FormatFloat(bar.Open, 'f', PriceDecimals, 64)); open > 0 {
+				return open, nil
+			}
+		}
+	}
+	return 0, errors.New("当日开盘价不可用")
+}
+
+func (d Data) readQuote(ctx context.Context, instrument Instrument, withMinutes bool) (Quote, error) {
+	if err := instrument.Validate(); err != nil {
 		return Quote{}, err
 	}
-	if len(quote.Minutes) == 0 {
-		return Quote{}, errors.New("AData 未返回分时行情")
+	stock := SecurityByCode(instrument.Code)
+	if stock.Code == "" {
+		return Quote{}, errSecurityNotFound
 	}
-	quote.Source = "AData"
+	stock, quote, err := d.publicSnapshot(ctx, stock)
+	if err != nil {
+		return Quote{}, err
+	}
+	if !quote.MatchesCurrency(instrument) {
+		return Quote{}, ErrQuoteCurrency
+	}
+	if err := quote.validateSnapshot(); err != nil {
+		return Quote{}, err
+	}
+	if withMinutes {
+		quote.Minutes, quote.MinuteError = d.tencentMinutes(ctx, stock, quote.Last.At)
+	}
 	return quote, nil
 }

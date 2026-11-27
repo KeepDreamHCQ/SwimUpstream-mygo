@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"adata/internal/market"
+	"adata/internal/portfolio"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -79,6 +81,107 @@ func TestSettingsDialogWorkflow(t *testing.T) {
 			click("取消")
 			if a.settings.open {
 				t.Fatal("Cancel did not dismiss the dialog")
+			}
+		})
+	}
+}
+
+func TestStatusBarSettingsWorkflow(t *testing.T) {
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a := newMenuBarFixture(t)
+			bank := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+			etf := market.Stock{Code: "159915", Name: "创业板ETF", Exchange: "SZ"}
+			hk := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+			a.portfolio.snapshot.Rows = []portfolio.Row{
+				{Instrument: bank.Instrument(), Name: bank.Name, Quantity: 100},
+				{Instrument: etf.Instrument(), Name: etf.Name, Quantity: 100},
+			}
+			for _, stock := range []market.Stock{bank, hk} {
+				if err := a.market.watch.Update(market.WatchEntry{Stock: stock, Favorite: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := a.settings.saveFile(settingsFile{FeeRate: "0.025"}); err != nil {
+				t.Fatal(err)
+			}
+			options := ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}}
+			view := ui.NewTesterWith(a.view, size[0], size[1], options)
+			click := func(label string) {
+				t.Helper()
+				if err := view.Click(label); err != nil {
+					t.Fatalf("click %q: %v\n%q", label, err, view.Texts())
+				}
+			}
+			openPicker := func(label string) {
+				t.Helper()
+				picker, ok := view.AccessByRole(ui.RoleMenuButton, label)
+				if !ok || picker.Offscreen || picker.Bounds.X+picker.Bounds.W > float32(size[0]) || picker.Bounds.H < fieldHeight {
+					t.Fatalf("picker %q is not reachable: %+v", label, picker)
+				}
+				view.ClickAt(picker.Bounds.X+picker.Bounds.W/2, picker.Bounds.Y+picker.Bounds.H/2)
+			}
+			const first, second = "第一只股票", "第二只股票（选填）"
+			click("设置")
+			if a.settings.statusBar.ShowPrices || view.HasText(first) {
+				t.Fatal("a fee-only settings file should default to the icon")
+			}
+			click(statusBarPricesLabel)
+			click("保存")
+			if !a.settings.open || !view.HasText("请选择至少一只股票") {
+				t.Fatalf("empty price mode should leave the form open: %q", view.Texts())
+			}
+			openPicker(first)
+			var picks int
+			for _, node := range view.AccessAll() {
+				if node.Role == ui.RoleMenuItemRadio {
+					picks++
+				}
+			}
+			if picks != 4 || !view.HasText("创业板ETF · 159915") {
+				t.Fatalf("expected three distinct securities and a clear option: %q", view.Texts())
+			}
+			click("农业银行 · 601288")
+			openPicker(second)
+			if _, ok := view.AccessByRole(ui.RoleMenuItemRadio, "农业银行 · 601288"); ok {
+				t.Fatal("the other picker should exclude a stock already selected")
+			}
+			click("腾讯控股 · 00700.HK")
+			click("保存")
+			want := statusBarSettings{ShowPrices: true, Stocks: [2]market.Stock{bank, hk}}
+			if a.settings.open || a.menuBar.status != want {
+				t.Fatalf("settings did not apply the two selections: %+v", a.menuBar.status)
+			}
+			file, err := a.settings.readFile()
+			if err != nil || file.FeeRate != "0.025" || file.StatusBar != want {
+				t.Fatalf("saved settings = %+v, %v", file, err)
+			}
+
+			click("设置")
+			click(statusBarIconLabel)
+			click("取消")
+			if a.menuBar.status != want {
+				t.Fatal("cancel applied a draft mode change")
+			}
+			click("设置")
+			click(statusBarIconLabel)
+			click("保存")
+			if a.menuBar.status.ShowPrices || a.menuBar.status.Stocks != want.Stocks {
+				t.Fatal("returning to the icon should remember the selections")
+			}
+
+			a = &app{ctx: t.Context(), settings: appSettings{path: a.settings.path}}
+			view = ui.NewTesterWith(a.view, size[0], size[1], options)
+			click("设置")
+			if a.settings.statusBar.ShowPrices || a.settings.statusBar.Stocks != want.Stocks {
+				t.Fatal("the saved mode and selections were not restored")
+			}
+			click(statusBarPricesLabel)
+			openPicker(first)
+			click(statusBarNoStock)
+			click("保存")
+			if got := a.menuBar.status.activeStocks(); len(got) != 1 || got[0] != hk {
+				t.Fatalf("an empty first slot should leave only the second stock: %+v", got)
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"math/big"
@@ -18,9 +19,10 @@ import (
 func (a *app) portfolioToolbar(c *ui.Context, title string, actions func()) {
 	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(spaceSM).Children(func() {
 		pageTitle(c, title)
-		ui.Row(c).AlignItems(ui.Center).Gap(spaceSM).Children(func() {
+		ui.Row(c).Wrap().AlignItems(ui.Center).Gap(spaceSM).Children(func() {
 			actions()
 			if primaryAction(c, "新增成交").Clicked() {
+				a.portfolio.positions.notice, a.portfolio.positions.actionError = "", nil
 				a.portfolio.editTrade(portfolio.Trade{})
 			}
 		})
@@ -57,13 +59,21 @@ func (a *app) portfolioView(c *ui.Context) {
 					ui.Select(c, &p.currency, currencies).Label("持仓币种").MinHeight(fieldHeight)
 				}
 				if secondaryAction(c, "成交记录").Clicked() {
-					p.showHistory = true
+					p.positions.alerts.editingAlerts = false
+					p.positions.notice, p.positions.actionError = "", nil
+					p.showHistory, p.historyQuery, p.selected = true, "", -1
 				}
 				if secondaryAction(c, "刷新").Disabled(p.refreshing || len(p.snapshot.Rows) == 0).Clicked() {
+					p.positions.notice, p.positions.actionError = "", nil
 					a.refreshPortfolio()
 				}
 			})
 			p.overview(c)
+			if p.positions.actionError != nil {
+				errorLabel(c, p.positions.actionError.Error())
+			} else if p.positions.notice != "" {
+				statusLabel(c, p.positions.notice)
+			}
 			if len(p.snapshot.Rows) == 0 {
 				p.positions.returned = false
 				emptyPanel(c, "暂无持仓")
@@ -71,7 +81,13 @@ func (a *app) portfolioView(c *ui.Context) {
 				a.positionTable(c)
 			}
 		}
-		a.tradeEditor(c)
+		if !p.showHistory && p.positions.alerts.editingAlerts {
+			if a.editPriceAlerts(c, p.positions.alerts.stock, &p.positions.alerts.priceAlertEditor) {
+				p.positions.notice = "已保存提醒"
+			}
+		} else {
+			a.tradeEditor(c)
+		}
 	})
 }
 
@@ -182,10 +198,8 @@ func (a *app) positionTable(c *ui.Context) {
 		return tradeSecurity{row.Instrument, p.instrumentName(row.Instrument, row.Name)}.label()
 	}
 	browser.table.CellMenu = func(m *ui.Menu, i, _ int) {
-		if m.Item("新增成交").Chosen() {
-			row := rows[i]
-			p.editTrade(portfolio.Trade{Instrument: row.Instrument, Name: row.Name})
-		}
+		row := rows[i]
+		a.stockActionMenu(m, browser, row.Instrument, row.Name, p.rowStock(row))
 	}
 	columns := []ui.TableColumn{
 		{Title: "证券 / 市值", MinWidth: 145, ID: valueColumn, Sortable: true},
@@ -222,7 +236,7 @@ func (a *app) positionTable(c *ui.Context) {
 		openRow = browser.selected
 	}
 	if openRow >= 0 && openRow < len(rows) {
-		a.openStock(browser, p.rowStock(rows[openRow]), nil)
+		a.openStock(browser, p.rowStock(rows[openRow]))
 	}
 }
 
@@ -404,7 +418,7 @@ func staleQuoteTime(quote market.MinuteQuote, code string, err error, now time.T
 	}
 	at, now := quote.At.In(market.Beijing), now.In(market.Beijing)
 	if err != nil || at.Format(time.DateOnly) != now.Format(time.DateOnly) ||
-		market.TradingSessionFor(code, now) >= 0 && now.Sub(at) > 2*time.Minute {
+		market.TradingSessionFor(code, now) >= 0 && (now.Sub(at) > 2*time.Minute || at.Sub(now) > 2*time.Minute) {
 		return at.Format("01-02 15:04")
 	}
 	return ""
@@ -505,21 +519,43 @@ func (p *portfolioPage) tradeActionLabel(trade portfolio.Trade) string {
 		trade.At.In(market.Beijing).Format(time.DateTime))
 }
 
+const tradeHistoryFilterLabel = "筛选成交记录"
+
 func (a *app) tradeHistory(c *ui.Context) {
 	p := &a.portfolio
-	trades := p.ledger.Trades()
-	slices.Reverse(trades)
+	allTrades := p.ledger.Trades()
+	slices.Reverse(allTrades)
+	if len(allTrades) == 0 {
+		p.historyQuery = ""
+	}
 	a.portfolioToolbar(c, "成交记录", func() {
+		if len(allTrades) > 0 {
+			if ui.SearchField(c, &p.historyQuery).Label(tradeHistoryFilterLabel).
+				Placeholder("股票代码或简称").Width(188).MinHeight(controlHeight).Changed() {
+				p.selected = -1
+			}
+		}
 		if secondaryAction(c, "返回持仓").Clicked() {
-			p.showHistory = false
+			p.showHistory, p.historyQuery, p.selected = false, "", -1
 		}
 	})
 	if p.historyError != "" {
 		errorLabel(c, p.historyError)
 	}
-	if len(trades) == 0 {
+	if len(allTrades) == 0 {
 		emptyPanel(c, "暂无成交")
 		return
+	}
+	trades := p.filterTrades(allTrades)
+	if p.selected >= len(trades) {
+		p.selected = -1
+	}
+	if foldSearchQuery(p.historyQuery) != "" {
+		if len(trades) == 0 {
+			emptyPanel(c, "没有匹配的成交记录")
+			return
+		}
+		statusLabel(c, fmt.Sprintf("共 %d 条匹配成交", len(trades))).Key("history-filter-status")
 	}
 	p.history.Selected = &p.selected
 	p.history.Key = func(i int) any { return trades[i].ID }
@@ -658,6 +694,9 @@ func (a *app) tradeEditor(c *ui.Context) bool {
 			})
 		})
 	}).Label(title).Padding(spaceLG).Radius(dialogRadius).Background(c.Theme().Surface).Border(1, c.Theme().Border)
+	if !p.editing {
+		f.resetSearch("")
+	}
 	return saved
 }
 
@@ -676,8 +715,6 @@ func (a *app) tradeSecurityField(c *ui.Context, f *tradeForm, locals map[string]
 					security := locals[code]
 					if security.Kind == market.StockKind && a.portfolio.stockNames[code] != "" {
 						security.name = a.portfolio.stockNames[code]
-					} else if security.Kind == market.ETFKind && security.name == "" {
-						security.name = a.portfolio.etfName(code)
 					}
 					label := security.label()
 					if m.Item(label).ID(code).Tooltip(label).Chosen() {
@@ -700,18 +737,6 @@ func (a *app) tradeSecurityField(c *ui.Context, f *tradeForm, locals map[string]
 }
 
 func (a *app) tradeSearch(c *ui.Context, f *tradeForm) {
-	stocks, hk, etfs := &a.market.catalog, &a.market.hkCatalog, &a.portfolio.etfs
-	load := func(retry bool) {
-		if stocks.value == nil && (retry || stocks.err == nil) {
-			a.withCatalog(nil)
-		}
-		if a.data.HasLongbridge() && hk.value == nil && (retry || hk.err == nil) {
-			readMarket(a, a.ctx, hk, a.data.HongKongStocks, nil)
-		}
-		if etfs.value == nil && (retry || etfs.err == nil) {
-			readMarket(a, a.ctx, etfs, market.ETFs, nil)
-		}
-	}
 	t := c.Theme()
 	combo := ui.ComboboxBase(c, &f.code)
 	combo.Input.Label(tradeSecurityLabel).Placeholder(tradeSecurityLabel).AutoComplete(ui.AutoCompleteList).
@@ -723,15 +748,34 @@ func (a *app) tradeSearch(c *ui.Context, f *tradeForm) {
 	if changed && query != f.selected.Code && (parsed.Code == "" || parsed.Code != f.selected.Code) {
 		f.name = ""
 	}
+	if query != f.searchQuery {
+		f.resetSearch(query)
+	}
+	search := func(retry bool) {
+		if a.window == nil || f.search.busy() || !f.search.at.IsZero() || (f.search.err != nil && !retry) {
+			return
+		}
+		scope, cancel := context.WithCancel(a.ctx)
+		f.cancelSearch = cancel
+		readMarket(a, scope, &f.search, a.securitySearch(query, 250*time.Millisecond), func() {
+			f.cancelSearch = nil
+			cancel()
+		})
+	}
 	if query == "" || parsed.Code != "" || len(query) == 6 && strings.Trim(query, "0123456789") == "" {
 		combo.SetOpen(false)
-		if parsed.Instrument().Kind == market.ETFKind && etfs.value == nil && etfs.err == nil {
-			readMarket(a, a.ctx, etfs, market.ETFs, nil)
+		if parsed.Code != "" && (f.selected.Code != parsed.Code ||
+			market.IsHongKong(parsed.Code) && !market.ValidCurrency(f.selected.Currency)) {
+			search(false)
 		}
+	}
+	matches := f.search.value
+	if a.window == nil && f.search.at.IsZero() && !f.search.busy() && f.search.err == nil {
+		matches = a.localStockMatches(query)
 	}
 	combo.Popup(func(panel ui.Element) {
 		panel.Width(280).Padding(spaceXS).Radius(cardRadius).Background(t.Surface).Border(1, t.Border)
-		load(false)
+		search(false)
 		option := func(code, label string) {
 			item := combo.Item(code).Label(label).FillWidth().MinHeight(fieldHeight).
 				Padding(0, spaceSM).AlignItems(ui.Center).Radius(t.Radius)
@@ -740,7 +784,6 @@ func (a *app) tradeSearch(c *ui.Context, f *tradeForm) {
 			}
 			item.Children(func() { ui.Text(c, label).SingleLine().Ellipsis("…").Tooltip(label) })
 		}
-		matches := slices.Concat(matchStocks(slices.Concat(stocks.value, hk.value), query), matchStocks(etfs.value, query))
 		const maxMatches = 12
 		if len(matches) > 0 {
 			ui.Scroll(c).FillWidth().MaxHeight(3 * fieldHeight).KeepScrollbars(true).Children(func() {
@@ -750,23 +793,24 @@ func (a *app) tradeSearch(c *ui.Context, f *tradeForm) {
 			})
 		}
 		switch {
-		case stocks.err != nil || hk.err != nil || etfs.err != nil:
-			option("", "名单加载失败，点击重试")
+		case f.search.err != nil:
+			option("", "搜索失败，点击重试")
+		case f.search.busy():
+			statusLabel(c, "正在搜索证券…").Padding(spaceXS, spaceSM)
 		case len(matches) > maxMatches:
 			statusLabel(c, "继续输入以缩小范围").Padding(spaceXS, spaceSM)
-		case stocks.value == nil || etfs.value == nil || a.data.HasLongbridge() && hk.value == nil:
-			statusLabel(c, "正在读取证券名单…").Padding(spaceXS, spaceSM)
 		case len(matches) == 0:
 			statusLabel(c, "没有匹配的证券").Padding(spaceSM)
 		}
 	})
 	if code, chosen := combo.Chosen(); chosen {
 		if code == "" {
-			load(true)
+			search(true)
 			combo.SetOpen(true)
-		} else {
-			f.code, f.name, f.selected = code, "", tradeSecurity{}
-			f.selected = a.resolveTradeSecurity(nil)
+		} else if i := slices.IndexFunc(matches, func(stock market.Stock) bool { return stock.Code == code }); i >= 0 {
+			match := matches[i]
+			f.chooseSecurity(tradeSecurity{match.Instrument(), match.Name})
+			f.resetSearch("")
 		}
 	}
 }

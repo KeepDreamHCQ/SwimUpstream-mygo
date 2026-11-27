@@ -2,7 +2,6 @@ package market
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -41,7 +40,7 @@ func stabilityResponse(data string) *http.Response {
 	}
 }
 
-func TestSeriesPrefersFinShareAndFallsBack(t *testing.T) {
+func TestSeriesFallbacksWhenTencentLacksTheRequestedAdjustment(t *testing.T) {
 	day := time.Date(2026, 1, 5, 0, 0, 0, 0, Beijing)
 	var lbCalls int
 	lbFail := false
@@ -62,6 +61,22 @@ func TestSeriesPrefersFinShareAndFallsBack(t *testing.T) {
 		}
 		return nil, context.DeadlineExceeded
 	})
+
+	d.httpClient = &http.Client{Transport: marketTransport(func(req *http.Request) (*http.Response, error) {
+		parts := strings.Split(req.URL.Query().Get("param"), ",")
+		if len(parts) != 6 {
+			t.Fatalf("unexpected history parameters: %v", parts)
+		}
+		path := "/appstock/app/fqkline/get"
+		if strings.HasPrefix(parts[0], "hk") {
+			path = "/appstock/app/hkfqkline/get"
+		}
+		if req.URL.Path != path {
+			t.Fatalf("unexpected Tencent history request: %s", req.URL.Path)
+		}
+		// Tencent can send unadjusted rows even when qfq/hfq was requested.
+		return stabilityResponse(fmt.Sprintf(`{%q:{%q:[["2026-01-05","3","4","5","3","200"]]}}`, parts[0], parts[1])), nil
+	})}
 
 	fsFail := false
 	var bridgeCalls [][]string
@@ -125,154 +140,6 @@ func TestSeriesPrefersFinShareAndFallsBack(t *testing.T) {
 	// Backward-adjusted HK skips Longbridge and surfaces both FinShare and unsupported Longbridge errors.
 	if _, err := d.Series(t.Context(), "00700.HK", Day, BackwardAdjusted, day, day); err == nil || !strings.Contains(err.Error(), "不复权和前复权") {
 		t.Fatalf("HK backward-adjusted error: %v", err)
-	}
-}
-
-func TestQuotePrefersFinShareAndFallsBackForMinutesAndAlerts(t *testing.T) {
-	now := time.Date(2026, 11, 25, 13, 44, 0, 0, Beijing)
-	old := now.Add(-3 * time.Minute)
-	fresh := now.Add(-time.Minute)
-
-	lbAt := fresh
-	lbMinutes := []MinuteQuote{{At: fresh, Price: 13_995_000}}
-	lbFail := false
-	d := stabilityFeed(t, func(req *http.Request) (*http.Response, error) {
-		if lbFail {
-			return nil, context.DeadlineExceeded
-		}
-		switch req.URL.Path {
-		case "/quote/quotes":
-			return stabilityResponse(fmt.Sprintf(`{"secu_quote":[{"symbol":"600519.SH","last_done":"1401","open":"1390","timestamp":"%d"}]}`, lbAt.Unix())), nil
-		case "/quote/intraday":
-			if len(lbMinutes) == 0 {
-				return stabilityResponse(`{}`), nil
-			}
-			return stabilityResponse(fmt.Sprintf(`{"lines":[{"price":"1399.5","avg_price":"1398","timestamp":"%d"}]}`, lbMinutes[0].At.Unix())), nil
-		default:
-			return nil, fmt.Errorf("unexpected quote request %s", req.URL.Path)
-		}
-	})
-
-	fsFail := false
-	fsAt := fresh
-	fsMinuteErr := ""
-	adataAt := fresh
-	d.bridge = func(_ context.Context, result any, args ...string) error {
-		switch args[0] {
-		case "finshare-quote":
-			if fsFail {
-				return errors.New("finshare quote unavailable")
-			}
-			payload := fmt.Sprintf(`{"previous_close":13900000,"open":13950000,"high":14100000,"low":13880000,"last":{"at":"%s","price":14000000},"minutes":[],"minute_error":"%s"}`,
-				fsAt.Format(time.RFC3339), fsMinuteErr)
-			return json.Unmarshal([]byte(payload), result)
-		case "intraday":
-			if !slices.Equal(args, []string{"intraday", "stock", "600519"}) {
-				t.Fatalf("unexpected AData backup query: %v", args)
-			}
-			*result.(*Quote) = Quote{Minutes: []MinuteQuote{{At: adataAt, Price: 13_990_000}}}
-			return nil
-		default:
-			t.Fatalf("unexpected bridge query: %v", args)
-			return nil
-		}
-	}
-
-	instrument := StockByCode("600519").Instrument()
-	// FinShare snapshot succeeds, missing minutes are backfilled from same-day Longbridge minutes.
-	fsMinuteErr = "FinShare 未返回有效分时"
-	quote, err := d.Intraday(t.Context(), instrument)
-	if err != nil || quote.Source != FinShareSource || quote.Latest().Price != 14_000_000 || len(quote.Minutes) != 1 || quote.MinuteError != nil {
-		t.Fatalf("FinShare snapshot with Longbridge backup minutes: %+v, %v", quote, err)
-	}
-
-	// If Longbridge minutes are empty, mainland backfills minutes from same-day AData while keeping FinShare snapshot.
-	lbMinutes = nil
-	quote, err = d.Intraday(t.Context(), instrument)
-	if err != nil || quote.Source != FinShareSource || len(quote.Minutes) != 1 || quote.Minutes[0].Price != 13_990_000 || quote.MinuteError != nil {
-		t.Fatalf("FinShare snapshot with AData backup minutes: %+v, %v", quote, err)
-	}
-
-	// Other day's backup minutes must not replace a valid snapshot's missing chart.
-	adataAt = now.AddDate(0, 0, -1)
-	quote, err = d.Intraday(t.Context(), instrument)
-	if err != nil || quote.Source != FinShareSource || len(quote.Minutes) != 0 || quote.MinuteError == nil {
-		t.Fatalf("other day's minutes must not attach to FinShare snapshot: %+v, %v", quote, err)
-	}
-
-	// AlertQuote switches from stale FinShare quote to fresh Longbridge quote, then AData if Longbridge is also stale.
-	clock := func() time.Time { return now }
-	fsAt = old
-	quote, err = d.alertQuote(t.Context(), instrument, clock)
-	if err != nil || quote.Source != LongbridgeSource || !quote.Latest().At.Equal(fresh) {
-		t.Fatalf("stale FinShare did not switch to fresh Longbridge for alerts: %+v, %v", quote, err)
-	}
-	lbAt = old
-	adataAt = fresh
-	quote, err = d.alertQuote(t.Context(), instrument, clock)
-	if err != nil || quote.Source != "AData" || !quote.Latest().At.Equal(fresh) || quote.Open != 13_950_000 {
-		t.Fatalf("stale FinShare+Longbridge did not switch to fresh AData with open preserved: %+v, %v", quote, err)
-	}
-	adataAt = old
-	quote, err = d.alertQuote(t.Context(), instrument, clock)
-	entry := WatchEntry{Stock: StockByCode("600519"), Rules: [2]PriceAlert{{Target: 10_000_000}}}
-	if err != nil || len(entry.ApplyQuote(now, quote)) != 0 {
-		t.Fatalf("stale quotes triggered alert: %+v, %v", quote, err)
-	}
-
-	// When FinShare fails completely, fallback chain goes Longbridge -> AData.
-	fsFail = true
-	lbAt = fresh
-	quote, err = d.LatestQuote(t.Context(), instrument)
-	if err != nil || quote.Source != LongbridgeSource || quote.Latest().Price != 14_010_000 {
-		t.Fatalf("FinShare failure did not fall back to Longbridge: %+v, %v", quote, err)
-	}
-	lbFail = true
-	adataAt = fresh
-	quote, err = d.LatestQuote(t.Context(), instrument)
-	if err != nil || quote.Source != "AData" || quote.Latest().Price != 13_990_000 {
-		t.Fatalf("FinShare+Longbridge failure did not fall back to AData: %+v, %v", quote, err)
-	}
-}
-
-func TestIntradayWithOpenUsesSameDayFallback(t *testing.T) {
-	now := time.Now().In(Beijing)
-	instrument := Instrument{Kind: ETFKind, Code: "510300"}
-	for _, tc := range []struct {
-		name      string
-		at        time.Time
-		lookupErr error
-		wantOpen  int64
-		wantCalls int
-	}{
-		{name: "today", at: now, wantOpen: 40_100, wantCalls: 1},
-		{name: "lookup failed", at: now, lookupErr: context.DeadlineExceeded, wantCalls: 1},
-		{name: "old quote", at: now.AddDate(0, 0, -1)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
-			d := Data{bridge: func(_ context.Context, result any, args ...string) error {
-				switch {
-				case args[0] == "finshare-quote":
-					return errors.New("finshare unavailable")
-				case slices.Equal(args, []string{"intraday", "etf", "510300"}):
-					*result.(*Quote) = Quote{Minutes: []MinuteQuote{{At: tc.at, Price: 40_500}}}
-				case slices.Equal(args, []string{"opening-price", "etf", "510300", now.Format(time.DateOnly)}):
-					calls++
-					if tc.lookupErr != nil {
-						return tc.lookupErr
-					}
-					*result.(*int64) = 40_100
-				default:
-					t.Fatalf("unexpected bridge query: %v", args)
-				}
-				return nil
-			}}
-			quote, err := d.IntradayWithOpen(t.Context(), instrument)
-			if err != nil || quote.Open != tc.wantOpen || len(quote.Minutes) != 1 || quote.Latest().Price != 40_500 || calls != tc.wantCalls {
-				t.Fatalf("intraday with opening price: %+v, %v, opening lookups=%d", quote, err, calls)
-			}
-		})
 	}
 }
 
@@ -447,6 +314,49 @@ except ValueError:
 else:
     raise AssertionError("accepted Sina snapshot without exchange timestamp")
 
+# 4b. Reject bogus same-day future timestamps (> 2 min ahead) and skip slow EastMoney minutes after a slow fallback to Sina.
+now_bj = datetime.now(bridge["BEIJING"]).replace(microsecond=0)
+future_dt = now_bj.replace(hour=23, minute=59, second=0)
+if (future_dt - now_bj).total_seconds() > 180:
+    em_response["snap"] = {"data": {"f57": "600519", "f59": 2, "f43": 146880, "f46": 145800, "f60": 146000, "f86": int(future_dt.timestamp())}}
+    sina_text = 'var hq_str_sh600519="贵州茅台,' + ",".join(["0"] * 29) + f',{future_dt.strftime("%Y-%m-%d,%H:%M:%S")},00";'
+    try:
+        bridge["finshare_quote"](NS(kind="stock", code="600519", minutes=0))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted same-day future snapshot timestamp")
+
+# 4c. Forming-bar minute fallback clamps end-of-minute timestamp to now so newer snapshots are never rejected.
+from datetime import timedelta as _td
+forming_at = (now_bj + _td(seconds=45)).replace(second=0)
+if forming_at <= now_bj:
+    forming_at += _td(minutes=1)
+if forming_at.date() == now_bj.date():
+    em_response["snap"] = None
+    sina_snap = None
+    em_response["min1"] = {"data": {"code": "600519", "market": 1, "preKPrice": 1460.0, "klines": [
+        f"{forming_at.strftime('%Y-%m-%d %H:%M')},1458.0,1468.8,1470.0,1455.0,100,1468800.0",
+    ]}}
+    q = bridge["finshare_quote"](NS(kind="stock", code="600519", minutes=1))
+    assert datetime.fromisoformat(q["last"]["at"]) <= datetime.now(bridge["BEIJING"]) + _td(seconds=2)
+
+# 4d. When EastMoney snapshot failed slowly and Sina succeeded, finshare_quote preserves the Sina snapshot instead of calling EastMoney minutes.
+em_response["snap"] = None
+em_response["min1"] = None
+min_calls_before = len(em_calls)
+sina_snap = NS(last_price=1468.8, prev_close=1460.0, day_open=1458.0, day_high=1470.85, day_low=1447.0, volume=27367.0, amount=3998759326.0)
+sina_text = 'var hq_str_sh600519="贵州茅台,' + ",".join(["0"] * 29) + ',2026-11-25,14:31:04,00";'
+orig_mono = bridge["time"].monotonic
+ticks = iter([0.0, 2.5])
+bridge["time"].monotonic = lambda: next(ticks)
+try:
+    q = bridge["finshare_quote"](NS(kind="stock", code="600519", minutes=1))
+finally:
+    bridge["time"].monotonic = orig_mono
+assert q["last"]["price"] == 14688000 and q["open"] == 14580000 and q["minute_error"] != ""
+assert all(call[0] != "min1" for call in em_calls[min_calls_before:])
+
 # 5. Capital flows: maps EastMoney fflow klines into main/sm/mid/lg/max in reverse date order.
 em_response["flow"] = {"data": {"code": "600519", "market": 1, "klines": [
     "2026-11-24,-294602960.0,-716281.0,295319248.0,-320184928.0,25581968.0",
@@ -535,36 +445,19 @@ assert rep["report_date"] == "2026-09-30" and rep["notice_date"] == "2026-10-31"
 func TestStockCatalogKeepsCachedAndBundledEntries(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "stock-catalog.json")
 	bank := Stock{Code: "000001", Name: "平安银行", Exchange: "SZ", Listed: "1991-04-03"}
-	old := Stock{Code: "920001", Name: "上次股票", Exchange: "BJ"}
-	cache, err := json.Marshal(stockCatalogCache{UpdatedAt: time.Now().Add(-25 * time.Hour), Stocks: []Stock{old}})
-	if err != nil {
+	cache := `{"updated_at":"2026-11-24T15:30:00+08:00","stocks":[
+		{"stock_code":"000001","short_name":" 变更简称 ","exchange":"SZ"},
+		{"stock_code":"920001","short_name":"上次股票","exchange":"BJ"},
+		{"stock_code":"920008","short_name":"错误市场","exchange":"SH"},
+		{"stock_code":"510300","short_name":"ETF","exchange":"SH"}
+	]}`
+	if err := os.WriteFile(path, []byte(cache), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, cache, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	base := []Stock{bank}
-	_, _, err = refreshStockCatalog(t.Context(), path, base, func(context.Context) ([]Stock, error) {
-		return nil, nil
-	})
-	if err == nil || !slices.Equal(readStockCatalog(path).Stocks, []Stock{old}) {
-		t.Fatalf("empty update affected the cached catalog: %v", err)
-	}
-	updated, next, err := refreshStockCatalog(t.Context(), path, base, func(context.Context) ([]Stock, error) {
-		return []Stock{
-			{Code: "000001", Name: " 变更简称 ", Exchange: "SZ"},
-			{Code: "600519", Name: "贵州茅台", Exchange: "SH"},
-			{Code: "920001", Name: "错误市场", Exchange: "SH"},
-			{Code: "510300", Name: "ETF", Exchange: "SH"},
-		}, nil
-	})
-	if err != nil || next.Before(time.Now().Add(23*time.Hour)) || len(updated) != 3 || updated[0].Name != "变更简称" || updated[0].Listed != bank.Listed || updated[2] != old {
-		t.Fatalf("partial update dropped or corrupted entries: %v, %v", updated, err)
-	}
-	_, _, err = refreshStockCatalog(t.Context(), path, base, func(context.Context) ([]Stock, error) {
-		return nil, errors.New("refresh called for fresh cache")
-	})
-	if err != nil {
-		t.Fatal(err)
+	stocks := mergeStockCatalog([]Stock{bank}, readStockCatalog(path).Stocks)
+	bank.Name = "变更简称"
+	want := []Stock{bank, {Code: "920001", Name: "上次股票", Exchange: "BJ"}}
+	if !slices.Equal(stocks, want) {
+		t.Fatalf("offline catalog = %+v, want %+v", stocks, want)
 	}
 }

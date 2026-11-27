@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -65,24 +65,35 @@ const (
 )
 
 type stockBrowser struct {
-	table    ui.ListState
-	selected int
-	returned bool
-	detail   *stockDetail
-	recent   []*stockDetail
+	table       ui.ListState
+	selected    int
+	returned    bool
+	detail      *stockDetail
+	recent      []*stockDetail
+	notice      string
+	actionError error
+	alerts      listPriceAlertEditor
+}
+
+func (a *app) stockActionMenu(m *ui.Menu, browser *stockBrowser, instrument market.Instrument, name string, stock market.Stock) {
+	if m.Item("新增成交").Chosen() {
+		a.openListTrade(browser, instrument, name)
+	}
+	if m.Item("提醒").Chosen() {
+		a.openListPriceEditor(browser, stock)
+	}
 }
 
 type marketPage struct {
 	stockBrowser
-	mode               browseMode
-	query              string
-	history            searchHistory
-	err                error
-	catalog            marketRead[[]market.Stock]
-	hkCatalog          marketRead[[]market.Stock]
-	confirm            marketRead[[]market.Bar]
-	matches            []market.Stock
-	nextCatalogRefresh time.Time
+	mode         browseMode
+	query        string
+	history      searchHistory
+	err          error
+	catalog      marketRead[[]market.Stock]
+	search       marketRead[[]market.Stock]
+	cancelSearch context.CancelFunc
+	matches      []market.Stock
 
 	watch             *market.WatchList
 	watchError        error
@@ -126,9 +137,18 @@ func matchStocks(catalog []market.Stock, query string) []market.Stock {
 }
 
 func (p *marketPage) showLanding() {
+	p.stopSearch()
 	p.mode, p.matches = marketLanding, nil
 	p.selected, p.err, p.returned = -1, nil, true
 	p.table = ui.ListState{}
+}
+
+func (p *marketPage) stopSearch() {
+	if p.cancelSearch != nil {
+		p.cancelSearch()
+		p.cancelSearch = nil
+	}
+	p.search = marketRead[[]market.Stock]{}
 }
 
 func (p *marketPage) showMatches(matches []market.Stock) {
@@ -137,58 +157,74 @@ func (p *marketPage) showMatches(matches []market.Stock) {
 	p.table = ui.ListState{}
 }
 
-func (a *app) withCatalog(ready func()) {
+func (a *app) loadLocalStocks() {
 	p := &a.market
 	if p.catalog.value != nil {
-		a.refreshStockCatalog()
-		if ready != nil {
-			ready()
-		}
 		return
 	}
 	readMarket(a, a.ctx, &p.catalog, market.LocalStocks, func() {
 		if p.catalog.err == nil {
 			a.portfolio.setStockNames(p.catalog.value)
 		}
-		a.refreshStockCatalog()
-		if ready != nil {
-			ready()
-		}
 	})
 }
 
-func (a *app) refreshStockCatalog() {
-	p := &a.market
-	now := time.Now()
-	if a.window == nil || a.ctx.Err() != nil || now.Before(p.nextCatalogRefresh) {
-		return
+func (a *app) localStockMatches(query string) []market.Stock {
+	securities := a.localTradeSecurities()
+	stocks := make([]market.Stock, 0, len(securities))
+	for _, code := range slices.Sorted(maps.Keys(securities)) {
+		security := securities[code]
+		stock := market.SecurityByCode(code)
+		if stock.Code != "" {
+			stock.Name, stock.Currency = security.name, security.Currency
+			stocks = append(stocks, stock)
+		}
 	}
-	p.nextCatalogRefresh = now.Add(market.StockCatalogMaxAge)
-	current := p.catalog.value
-	go func() {
-		ctx, cancel := context.WithTimeout(a.ctx, 90*time.Second)
-		defer cancel()
-		stocks, nextRefresh, err := market.RefreshStockCatalog(ctx, current)
-		if err != nil {
-			if a.ctx.Err() == nil {
-				log.Printf("刷新 A 股在线名单: %v", err)
+	matches := matchStocks(slices.Concat(a.market.catalog.value, stocks), query)
+	seen := make(map[string]bool, len(matches))
+	return slices.DeleteFunc(matches, func(stock market.Stock) bool {
+		duplicate := seen[stock.Code]
+		seen[stock.Code] = true
+		return duplicate
+	})
+}
+
+func (a *app) securitySearch(query string, delay time.Duration) func(context.Context) ([]market.Stock, error) {
+	offline := a.localStockMatches(query)
+	catalogLoaded := a.market.catalog.value != nil
+	return func(ctx context.Context) ([]market.Stock, error) {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-timer.C:
 			}
-			return
 		}
-		if a.ctx.Err() == nil {
-			a.window.Update(func() {
-				if a.ctx.Err() == nil {
-					p.catalog.value, p.catalog.at, p.catalog.err = stocks, time.Now(), nil
-					p.nextCatalogRefresh = nextRefresh
-					a.portfolio.setStockNames(stocks)
+		matches, err := a.data.SearchSecurities(ctx, query)
+		if len(matches) > 0 || ctx.Err() != nil {
+			return matches, err
+		}
+		if len(offline) > 0 {
+			return offline, nil
+		}
+		if !catalogLoaded {
+			if stocks, loadErr := market.LocalStocks(ctx); loadErr == nil {
+				if matches := matchStocks(stocks, query); len(matches) > 0 {
+					return matches, nil
 				}
-			})
+			}
 		}
-	}()
+		return nil, err
+	}
 }
 
 func (a *app) searchStocks() {
 	p := &a.market
+	if p.search.busy() {
+		return
+	}
 	query := strings.TrimSpace(p.query)
 	p.err = nil
 	if query == "" {
@@ -197,51 +233,47 @@ func (a *app) searchStocks() {
 	}
 	p.history.remember(query)
 	stock := market.StockByCode(query)
-	if stock.Exchange == "HK" {
-		a.openStock(&p.stockBrowser, stock, nil)
-		return
-	}
-	a.withCatalog(func() {
-		search := func() { a.showStockSearch(query, stock) }
-		if a.data.HasLongbridge() && stock.Code == "" && p.hkCatalog.value == nil {
-			readMarket(a, a.ctx, &p.hkCatalog, a.data.HongKongStocks, search)
+	show := func(matches []market.Stock, err error) {
+		if len(matches) == 0 && stock.Exchange == "HK" && (err != nil || a.window == nil) {
+			a.openStock(&p.stockBrowser, stock)
 			return
 		}
-		search()
+		a.showStockSearch(matches, err)
+	}
+	if a.window == nil {
+		show(a.localStockMatches(query), nil)
+		return
+	}
+	p.stopSearch()
+	scope, cancel := context.WithCancel(a.ctx)
+	p.cancelSearch = cancel
+	readMarket(a, scope, &p.search, a.securitySearch(query, 0), func() {
+		cancel()
+		p.cancelSearch = nil
+		show(p.search.value, p.search.err)
 	})
 }
 
-func (a *app) showStockSearch(query string, stock market.Stock) {
+func (a *app) showStockSearch(matches []market.Stock, err error) {
 	p := &a.market
-	matches := matchStocks(slices.Concat(p.catalog.value, p.hkCatalog.value), query)
-	switch len(matches) {
-	case 1:
-		a.openStock(&p.stockBrowser, matches[0], nil)
-	case 0:
-		if stock.Code != "" {
-			p.confirm = marketRead[[]market.Bar]{}
-			readMarket(a, a.ctx, &p.confirm, func(ctx context.Context) ([]market.Bar, error) {
-				return a.rawDailyBars(ctx, stock.Code, time.Now())
-			}, func() {
-				if p.confirm.err != nil {
-					p.err = fmt.Errorf("未能确认 %s · %w", stock.Code, p.confirm.err)
-				} else {
-					a.openStock(&p.stockBrowser, stock, p.confirm.value)
-				}
-			})
-		} else if p.catalog.err != nil {
-			p.err = fmt.Errorf("无法读取股票名单 · %w", p.catalog.err)
-		} else if p.hkCatalog.err != nil {
-			p.err = errors.New("港股名单暂不可用，请试用港股代码查询")
-		} else {
-			p.err = errors.New("没有匹配的股票")
-		}
+	switch {
+	case err != nil:
+		p.err = fmt.Errorf("证券搜索失败 · %w", err)
+	case len(matches) == 0:
+		p.err = errors.New("没有匹配的股票")
+	case len(matches) == 1:
+		a.openStock(&p.stockBrowser, matches[0])
 	default:
 		p.showMatches(matches)
 	}
 }
 
-func (a *app) openStock(p *stockBrowser, stock market.Stock, raw []market.Bar) {
+func (a *app) openStock(p *stockBrowser, stock market.Stock) {
+	if p == &a.market.stockBrowser {
+		a.market.stopSearch()
+	}
+	p.alerts.editingAlerts = false
+	p.notice, p.actionError = "", nil
 	p.closeStock()
 	i := slices.IndexFunc(p.recent, func(d *stockDetail) bool { return d.stock.Code == stock.Code })
 	var detail *stockDetail
@@ -271,12 +303,12 @@ func (a *app) openStock(p *stockBrowser, stock market.Stock, raw []market.Bar) {
 	detail.resetChart()
 	detail.tab = trendSection
 	detail.notice, detail.actionError = "", nil
-	a.hydrateStockDetail(detail)
-	if len(raw) > 0 {
-		detail.raw.value, detail.raw.at, detail.raw.err = raw, time.Now(), nil
-		a.recordRealtimeQuote(detail)
+	if known := a.knownQuote(detail.stock.Instrument(), detail); known.Latest().Price > 0 {
+		known.MinuteError = nil
+		detail.quote.value = known
 	}
-	a.loadStockHeader(detail, len(raw) == 0)
+	a.hydrateStockDetail(detail)
+	a.loadStockHeader(detail, true)
 	a.loadStockSection(detail, false)
 }
 
@@ -323,6 +355,7 @@ func (a *app) marketView(c *ui.Context) {
 }
 
 func (a *app) openFavorites() {
+	a.favorites.notice, a.favorites.actionError = "", nil
 	a.openWatch()
 	a.refreshFavoriteQuotes()
 }
@@ -353,6 +386,13 @@ func (a *app) favoritesView(c *ui.Context) {
 			return
 		}
 		a.favoritesTable(c, p, rows)
+		if p.alerts.editingAlerts {
+			if a.editPriceAlerts(c, p.alerts.stock, &p.alerts.priceAlertEditor) {
+				p.notice = "已保存提醒"
+			}
+		} else if a.tradeEditor(c) {
+			p.notice = "已保存成交"
+		}
 	})
 }
 
@@ -363,10 +403,15 @@ func (a *app) favoritesTable(c *ui.Context, p *stockBrowser, rows []market.Stock
 	}
 	p.table.Key = func(i int) any { return rows[i].Code }
 	p.table.Label = func(i int) string { return rows[i].Title() + " " + rows[i].Code }
+	p.table.CellMenu = func(m *ui.Menu, i, _ int) {
+		stock := rows[i]
+		a.stockActionMenu(m, p, stock.Instrument(), stock.Name, stock)
+	}
 	m := &a.menuBar
 	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(spaceSM).Children(func() {
 		pageTitle(c, "自选")
 		if secondaryAction(c, "刷新").Disabled(m.refreshing).Clicked() {
+			p.notice, p.actionError = "", nil
 			a.refreshFavoriteQuotes()
 		}
 	})
@@ -387,6 +432,11 @@ func (a *app) favoritesTable(c *ui.Context, p *stockBrowser, rows []market.Stock
 	label := statusLabel(c, status).Wrap()
 	if failed > 0 {
 		label.TextColor(c.Theme().Warning)
+	}
+	if p.actionError != nil {
+		errorLabel(c, p.actionError.Error())
+	} else if p.notice != "" {
+		statusLabel(c, p.notice)
 	}
 	now := time.Now().In(market.Beijing)
 	midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, market.Beijing)
@@ -442,13 +492,13 @@ func (a *app) favoritesTable(c *ui.Context, p *stockBrowser, rows []market.Stock
 		openRow = p.selected
 	}
 	if openRow >= 0 && openRow < len(rows) {
-		a.openStock(p, rows[openRow], nil)
+		a.openStock(p, rows[openRow])
 	}
 }
 
 func (a *app) marketControls(c *ui.Context) {
 	p := &a.market
-	busy := p.catalog.busy() || p.confirm.busy() || p.hkCatalog.busy()
+	busy := p.search.busy()
 	ui.Row(c).Gap(spaceSM).Wrap().AlignItems(ui.Center).Children(func() {
 		input := ui.TextInput(c, &p.query).Label("股票代码或简称").Placeholder("股票代码或简称").
 			Width(188).MinHeight(controlHeight).Disabled(busy).OnSubmit(a.searchStocks)
@@ -487,12 +537,8 @@ func (a *app) marketControls(c *ui.Context) {
 func (a *app) marketBrowseStatus(c *ui.Context) {
 	p := &a.market
 	switch {
-	case p.catalog.busy():
-		statusLabel(c, "正在读取股票名单…")
-	case p.hkCatalog.busy():
-		statusLabel(c, "正在读取港股名单…")
-	case p.confirm.busy():
-		statusLabel(c, "正在确认股票代码…")
+	case p.search.busy():
+		statusLabel(c, "正在搜索证券…")
 	case p.err != nil:
 		errorLabel(c, p.err.Error()).MaxWidth(480)
 	}
@@ -522,6 +568,6 @@ func (a *app) stockTable(c *ui.Context, p *stockBrowser, title string, rows []ma
 		p.returned = false
 	}
 	if (open || table.Submitted()) && p.selected >= 0 && p.selected < len(rows) {
-		a.openStock(p, rows[p.selected], nil)
+		a.openStock(p, rows[p.selected])
 	}
 }

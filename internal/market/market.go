@@ -116,13 +116,6 @@ func Stocks(ctx context.Context) ([]Stock, error) {
 	return stocks, err
 }
 
-// ETFs reads the exchange-traded fund catalog from Eastmoney.
-func ETFs(ctx context.Context) ([]Stock, error) {
-	var funds []Stock
-	err := run(ctx, &funds, "etfs")
-	return funds, err
-}
-
 // Daily returns forward-adjusted bars over the inclusive range of trade dates.
 func Daily(ctx context.Context, code string, start, end time.Time) ([]DailyBar, error) {
 	var bars []DailyBar

@@ -20,15 +20,47 @@ import (
 
 const defaultAlertRepeat = 2 * time.Minute
 
+const (
+	alertBaseLabel          = "涨跌幅基准"
+	alertBaseOpenLabel      = "开盘价"
+	alertBasePrevCloseLabel = "昨收盘价"
+)
+
 var (
 	alertLabels                 = [2]string{"涨到", "跌到"}
-	openAlertLabels             = [2]string{"较今开涨", "较今开跌"}
 	errNotificationsUnsupported = errors.New("not supported outside app bundle")
 )
+
+func percentAlertLabels(base market.PercentBase) [2]string {
+	if base == market.AlertBasePreviousClose {
+		return [2]string{"较昨收涨", "较昨收跌"}
+	}
+	return [2]string{"较今开涨", "较今开跌"}
+}
+
+func percentBaseShortLabel(base market.PercentBase) string {
+	if base == market.AlertBasePreviousClose {
+		return "昨收"
+	}
+	return "今开"
+}
 
 type alertNotifier interface {
 	Show(ctx context.Context, id, title, body string) error
 	Close(id string)
+}
+
+type priceAlertEditor struct {
+	editingAlerts  bool
+	alertInput     [2]string
+	openAlertInput [2]string
+	percentBase    market.PercentBase
+	alertFormError string
+}
+
+type listPriceAlertEditor struct {
+	stock market.Stock
+	priceAlertEditor
 }
 
 func alertNotificationID(code string, id market.AlertID) string {
@@ -78,26 +110,40 @@ func (a *app) toggleFavorite(d *stockDetail) {
 	}
 }
 
-func (a *app) openPriceEditor(d *stockDetail) {
+func (a *app) openAlertEditor(stock market.Stock, editor *priceAlertEditor) error {
 	a.openWatch()
-	d.actionError = a.market.watchError
+	if a.market.watchError != nil {
+		return a.market.watchError
+	}
 	if watch := a.market.watch; watch != nil {
-		entry := watch.Entry(d.stock.Code)
-		d.alertInput = [2]string{}
+		entry := watch.Entry(stock.Code)
+		editor.alertInput = [2]string{}
 		for i, rule := range entry.Rules {
 			if rule.Target > 0 {
-				d.alertInput[i] = portfolio.Yuan(rule.Target).FloatString(priceDigits(d.stock))
+				editor.alertInput[i] = portfolio.Yuan(rule.Target).FloatString(priceDigits(stock))
 			}
 		}
-		d.openAlertInput = [2]string{}
+		editor.openAlertInput = [2]string{}
 		for i, rule := range entry.OpenRules {
 			if rule.Target > 0 {
-				d.openAlertInput[i] = formatAlertPercent(rule.Target)
+				editor.openAlertInput[i] = formatAlertPercent(rule.Target)
 			}
 		}
-		d.alertFormError = ""
-		d.editingAlerts = true
+		editor.percentBase = entry.PercentBase
+		editor.alertFormError = ""
+		editor.editingAlerts = true
 	}
+	return nil
+}
+
+func (a *app) openPriceEditor(d *stockDetail) {
+	d.actionError = a.openAlertEditor(d.stock, &d.priceAlertEditor)
+}
+
+func (a *app) openListPriceEditor(b *stockBrowser, stock market.Stock) {
+	b.notice = ""
+	b.alerts.stock = stock
+	b.actionError = a.openAlertEditor(stock, &b.alerts.priceAlertEditor)
 }
 
 func priceDigits(stock market.Stock) int {
@@ -128,7 +174,8 @@ func editedRules(current [2]market.PriceAlert, inputs [2]string, digits int) ([2
 	return next, nil
 }
 
-func editedOpenRules(current [2]market.PriceAlert, inputs [2]string) ([2]market.PriceAlert, error) {
+func editedOpenRules(current [2]market.PriceAlert, inputs [2]string, base market.PercentBase, baseChanged bool) ([2]market.PriceAlert, error) {
+	labels := percentAlertLabels(base)
 	next := current
 	for i, input := range inputs {
 		if strings.TrimSpace(input) == "" {
@@ -137,82 +184,120 @@ func editedOpenRules(current [2]market.PriceAlert, inputs [2]string) ([2]market.
 		}
 		pct, err := portfolio.ParseAmount(input, 2)
 		if err != nil {
-			return current, fmt.Errorf("%s · 请输入非负百分比，最多 2 位小数", openAlertLabels[i])
+			return current, fmt.Errorf("%s · 请输入非负百分比，最多 2 位小数", labels[i])
 		}
 		if pct == 0 {
-			return current, fmt.Errorf("%s的幅度须大于 0", openAlertLabels[i])
+			return current, fmt.Errorf("%s的幅度须大于 0", labels[i])
 		}
 		if i == market.AlertBelow && pct >= 100*market.PriceScale {
-			return current, errors.New("较今开跌的幅度须小于 100%")
+			return current, fmt.Errorf("%s的幅度须小于 100%%", labels[i])
 		}
-		if pct != current[i].Target {
+		if pct != current[i].Target || baseChanged {
 			next[i] = market.PriceAlert{Target: pct}
 		}
 	}
 	return next, nil
 }
 
-func (a *app) savePriceRules(d *stockDetail) {
+func (a *app) savePriceRules(stock market.Stock, editor *priceAlertEditor) bool {
 	watch := a.market.watch
-	entry := watch.Entry(d.stock.Code)
-	prevRules, prevOpen := entry.Rules, entry.OpenRules
-	rules, err := editedRules(entry.Rules, d.alertInput, priceDigits(d.stock))
+	entry := watch.Entry(stock.Code)
+	prevRules, prevOpen, prevBase := entry.Rules, entry.OpenRules, entry.PercentBase
+	rules, err := editedRules(entry.Rules, editor.alertInput, priceDigits(stock))
 	var openRules [2]market.PriceAlert
+	percentBase := editor.percentBase
 	if err == nil {
-		openRules, err = editedOpenRules(entry.OpenRules, d.openAlertInput)
+		openRules, err = editedOpenRules(entry.OpenRules, editor.openAlertInput, percentBase, percentBase != prevBase)
 	}
 	if err == nil {
-		entry.Stock, entry.Rules, entry.OpenRules = d.stock, rules, openRules
+		if openRules[market.AlertAbove].Target == 0 && openRules[market.AlertBelow].Target == 0 {
+			percentBase = market.AlertBaseOpen
+		}
+		if stock.Name == "" {
+			stock.Name = entry.Stock.Name
+		}
+		if stock.Listed == "" {
+			stock.Listed = entry.Stock.Listed
+		}
+		if stock.Currency == "" {
+			stock.Currency = entry.Stock.Currency
+		}
+		entry.Stock, entry.Rules, entry.OpenRules, entry.PercentBase = stock, rules, openRules, percentBase
 		err = watch.Update(entry)
 	}
 	if err != nil {
-		d.alertFormError = err.Error()
-		return
+		editor.alertFormError = err.Error()
+		return false
 	}
 	for i := range rules {
 		if rules[i] != prevRules[i] {
-			a.acknowledgeAlert(alertNotificationID(d.stock.Code, market.AlertID{Kind: market.PriceRule, Direction: i}))
+			a.acknowledgeAlert(alertNotificationID(stock.Code, market.AlertID{Kind: market.PriceRule, Direction: i}))
 		}
-		if openRules[i] != prevOpen[i] {
-			a.acknowledgeAlert(alertNotificationID(d.stock.Code, market.AlertID{Kind: market.OpenPercentRule, Direction: i}))
+		if openRules[i] != prevOpen[i] || percentBase != prevBase {
+			a.acknowledgeAlert(alertNotificationID(stock.Code, market.AlertID{Kind: market.OpenPercentRule, Direction: i}))
 		}
 	}
-	d.editingAlerts = false
+	editor.editingAlerts = false
 	a.pollPriceAlerts(time.Now())
+	return true
 }
 
-func (a *app) editPriceAlerts(c *ui.Context, d *stockDetail) {
+func (a *app) editPriceAlerts(c *ui.Context, stock market.Stock, editor *priceAlertEditor) bool {
 	p := &a.market
-	entry := p.watch.Entry(d.stock.Code)
-	unit := market.CurrencyUnit(d.stock.Instrument().CurrencyCode())
-	digits := priceDigits(d.stock)
+	if p.watch == nil {
+		editor.editingAlerts = false
+		return false
+	}
+	entry := p.watch.Entry(stock.Code)
+	unit := market.CurrencyUnit(stock.Instrument().CurrencyCode())
+	digits := priceDigits(stock)
+	target := stock.Code
+	if stock.Name != "" {
+		target = stock.Name + " · " + stock.Code
+	}
 	_, height := c.Size()
-	ui.Modal(c, &d.editingAlerts, func() {
+	saved := false
+	ui.Modal(c, &editor.editingAlerts, func() {
 		ui.Column(c).Width(460).Gap(spaceMD).Children(func() {
-			pageTitle(c, "价格提醒")
-			ui.Scroll(c).FillWidth().MaxHeight(height - 150).Gap(spaceSM).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(spaceSM).Children(func() {
+				pageTitle(c, "价格提醒").Shrink(0)
+				statusLabel(c, target).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(target)
+			})
+			ui.Scroll(c).FillWidth().MaxHeight(height - 160).Gap(spaceSM).Children(func() {
 				statusLabel(c, "aData 运行时，交易时段内每分钟检查；未点「我知道了」的通知每两分钟重发。").Wrap()
 				for i, label := range alertLabels {
-					tradeField(c, label+"（"+unit+"）", &d.alertInput[i], "留空停用").FillWidth()
+					tradeField(c, label+"（"+unit+"）", &editor.alertInput[i], "留空停用").FillWidth()
 					var summary string
 					if hit := entry.Rules[i].Hit; hit != nil {
 						summary = fmt.Sprintf("已触发 · %s · %s %s", hit.At.In(market.Beijing).Format("01-02 15:04"),
 							portfolio.Yuan(hit.Price).FloatString(digits), unit)
 					}
-					a.alertRuleStatus(c, d, market.AlertID{Kind: market.PriceRule, Direction: i}, entry.Rules[i], label, summary)
+					a.alertRuleStatus(c, stock, editor, market.AlertID{Kind: market.PriceRule, Direction: i}, entry.Rules[i], label, summary)
 				}
-				for i, label := range openAlertLabels {
-					tradeField(c, label+"（%）", &d.openAlertInput[i], "留空停用").FillWidth()
+				ui.Field(c, alertBaseLabel, func() {
+					ui.RadioGroup(c, func() {
+						openOption := ui.Radio(c, &editor.percentBase, market.AlertBaseOpen, alertBaseOpenLabel).MinHeight(fieldHeight)
+						prevOption := ui.Radio(c, &editor.percentBase, market.AlertBasePreviousClose, alertBasePrevCloseLabel).MinHeight(fieldHeight)
+						if openOption.Changed() || prevOption.Changed() {
+							editor.alertFormError = ""
+						}
+					}).Row().Gap(spaceMD).Label(alertBaseLabel)
+				})
+				labels := percentAlertLabels(editor.percentBase)
+				savedLabels := percentAlertLabels(entry.PercentBase)
+				for i, label := range labels {
+					tradeField(c, label+"（%）", &editor.openAlertInput[i], "留空停用").FillWidth()
 					var summary string
 					if hit := entry.OpenRules[i].Hit; hit != nil {
-						change := percentText(big.NewRat(hit.Price-hit.Open, hit.Open), true)
+						base := entry.HitBasePrice(*hit)
+						change := percentText(big.NewRat(hit.Price-base, base), true)
 						summary = fmt.Sprintf("已触发 · %s · %s（%s %s）", hit.At.In(market.Beijing).Format("01-02 15:04"),
 							change, portfolio.Yuan(hit.Price).FloatString(digits), unit)
 					}
-					a.alertRuleStatus(c, d, market.AlertID{Kind: market.OpenPercentRule, Direction: i}, entry.OpenRules[i], label, summary)
+					a.alertRuleStatus(c, stock, editor, market.AlertID{Kind: market.OpenPercentRule, Direction: i}, entry.OpenRules[i], savedLabels[i], summary)
 				}
-				if d.alertFormError != "" {
-					errorLabel(c, d.alertFormError)
+				if editor.alertFormError != "" {
+					errorLabel(c, editor.alertFormError)
 				}
 				if p.alertError != nil {
 					statusLabel(c, p.alertError.Error()).Wrap().TextColor(c.Theme().Warning)
@@ -223,20 +308,21 @@ func (a *app) editPriceAlerts(c *ui.Context, d *stockDetail) {
 			})
 			ui.Row(c).Justify(ui.End).Gap(spaceSM).Children(func() {
 				if secondaryAction(c, "取消").Clicked() {
-					d.editingAlerts = false
+					editor.editingAlerts = false
 				}
 				if primaryAction(c, "保存").Clicked() {
-					a.savePriceRules(d)
+					saved = a.savePriceRules(stock, editor)
 				}
 			})
 		})
-	})
+	}).Label("价格提醒").Padding(spaceLG).Radius(dialogRadius).Background(c.Theme().Surface).Border(1, c.Theme().Border)
+	return saved
 }
 
-func (a *app) alertRuleStatus(c *ui.Context, d *stockDetail, id market.AlertID, rule market.PriceAlert, label, hitSummary string) {
+func (a *app) alertRuleStatus(c *ui.Context, stock market.Stock, editor *priceAlertEditor, id market.AlertID, rule market.PriceAlert, label, hitSummary string) {
 	p := &a.market
 	if rule.Hit != nil {
-		notifID := alertNotificationID(d.stock.Code, id)
+		notifID := alertNotificationID(stock.Code, id)
 		ui.Row(c).Wrap().AlignItems(ui.Center).Gap(spaceSM).Children(func() {
 			statusLabel(c, hitSummary)
 			if a.hasPendingAlert(notifID) {
@@ -245,16 +331,16 @@ func (a *app) alertRuleStatus(c *ui.Context, d *stockDetail, id market.AlertID, 
 				}
 			}
 			if secondaryAction(c, "重新启用").MinHeight(fieldHeight).Label("重新启用" + label + "提醒").Clicked() {
-				next := p.watch.Entry(d.stock.Code)
+				next := p.watch.Entry(stock.Code)
 				if id.Kind == market.OpenPercentRule {
 					next.OpenRules[id.Direction].Hit = nil
 				} else {
 					next.Rules[id.Direction].Hit = nil
 				}
 				if err := p.watch.Update(next); err != nil {
-					d.alertFormError = err.Error()
+					editor.alertFormError = err.Error()
 				} else {
-					d.alertFormError = ""
+					editor.alertFormError = ""
 					a.acknowledgeAlert(notifID)
 					a.pollPriceAlerts(time.Now())
 				}
@@ -318,7 +404,7 @@ func (a *app) pollPriceAlerts(now time.Time) {
 						quote.Latest().At.In(market.Beijing).Format(time.DateOnly) == today {
 						if cachedOpen[i] > 0 {
 							quote.Open = cachedOpen[i]
-						} else if !market.IsHongKong(instrument.Code) {
+						} else {
 							if open, openErr := a.data.OpeningPrice(a.ctx, instrument, now); openErr == nil {
 								quote.Open = open
 							}
@@ -387,12 +473,13 @@ func (a *app) applyAlertQuotes(stocks []market.Stock, results []quoteResult, now
 	if p.openDate != today {
 		p.openDate, p.openPrices = today, make(map[market.Instrument]int64)
 	}
-	failed, staleHK, missingOpen := 0, 0, 0
+	failed, staleHK, missingOpen, missingPrevClose := 0, 0, 0, 0
 	for i, result := range results {
 		if result.err != nil {
 			failed++
 			continue
 		}
+		a.syncQuote(stocks[i].Instrument(), result.quote, now, nil)
 		latest := result.quote.Latest()
 		if stocks[i].Exchange == "HK" && now.Sub(latest.At) > 2*time.Minute {
 			staleHK++
@@ -405,10 +492,14 @@ func (a *app) applyAlertQuotes(stocks []market.Stock, results []quoteResult, now
 			p.openPrices[stocks[i].Instrument()] = open
 		}
 		entry := p.watch.Entry(stocks[i].Code)
-		if open <= 0 && entry.HasActiveOpenRule() && latest.Price > 0 &&
-			now.Sub(latest.At) >= 0 && now.Sub(latest.At) <= 2*time.Minute &&
+		if latest.Price > 0 && now.Sub(latest.At) >= 0 && now.Sub(latest.At) <= 2*time.Minute &&
 			latest.At.In(market.Beijing).Format(time.DateOnly) == today {
-			missingOpen++
+			if open <= 0 && entry.HasActiveOpenRule() {
+				missingOpen++
+			}
+			if result.quote.PreviousClose <= 0 && entry.HasActivePreviousCloseRule() {
+				missingPrevClose++
+			}
 		}
 		hits := entry.ApplyQuote(now, result.quote)
 		if len(hits) == 0 {
@@ -429,8 +520,15 @@ func (a *app) applyAlertQuotes(stocks []market.Stock, results []quoteResult, now
 	if p.alertError == nil && staleHK != 0 {
 		p.alertError = fmt.Errorf("%d 只港股的成交时间已超过两分钟，提醒暂缓", staleHK)
 	}
-	if p.alertError == nil && missingOpen != 0 {
-		p.alertError = fmt.Errorf("%d 只股票暂无今日开盘价，涨跌幅提醒暂缓", missingOpen)
+	if p.alertError == nil && (missingOpen != 0 || missingPrevClose != 0) {
+		switch {
+		case missingOpen != 0 && missingPrevClose != 0:
+			p.alertError = fmt.Errorf("%d 只股票暂无今日开盘价、%d 只股票暂无昨收盘价，涨跌幅提醒暂缓", missingOpen, missingPrevClose)
+		case missingOpen != 0:
+			p.alertError = fmt.Errorf("%d 只股票暂无今日开盘价，涨跌幅提醒暂缓", missingOpen)
+		default:
+			p.alertError = fmt.Errorf("%d 只股票暂无昨收盘价，涨跌幅提醒暂缓", missingPrevClose)
+		}
 	}
 }
 
@@ -475,13 +573,15 @@ func formatAlertNotification(entry market.WatchEntry, id market.AlertID) (string
 	if id.Kind == market.OpenPercentRule {
 		rule := entry.OpenRules[id.Direction]
 		hit := rule.Hit
-		actual := percentText(big.NewRat(hit.Price-hit.Open, hit.Open), true)
-		body := fmt.Sprintf("%s %s%%（%s）· 报价 %s %s · 今开 %s %s · %s 北京时间",
-			openAlertLabels[id.Direction],
+		base := entry.HitBasePrice(*hit)
+		actual := percentText(big.NewRat(hit.Price-base, base), true)
+		body := fmt.Sprintf("%s %s%%（%s）· 报价 %s %s · %s %s %s · %s 北京时间",
+			percentAlertLabels(entry.PercentBase)[id.Direction],
 			formatAlertPercent(rule.Target),
 			actual,
 			portfolio.Yuan(hit.Price).FloatString(digits), unit,
-			portfolio.Yuan(hit.Open).FloatString(digits), unit,
+			percentBaseShortLabel(entry.PercentBase),
+			portfolio.Yuan(base).FloatString(digits), unit,
 			hit.At.In(market.Beijing).Format("15:04"),
 		)
 		return title, body

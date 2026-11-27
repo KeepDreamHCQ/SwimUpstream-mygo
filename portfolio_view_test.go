@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -36,7 +38,6 @@ func TestPortfolioWindowWorkflow(t *testing.T) {
 	}}
 	a.market.catalog.value = stocks
 	a.portfolio.setStockNames(stocks)
-	a.portfolio.etfs.value = []market.Stock{}
 	view := ui.NewTester(a.view, windowWidth, windowHeight)
 	click := func(label string) {
 		t.Helper()
@@ -125,23 +126,27 @@ func TestPortfolioWindowWorkflow(t *testing.T) {
 	requireSide(sellLabel)
 	view.Key(0, ui.KeyLeft)
 	requireSide(buyLabel)
-	a.portfolio.etfs.value = nil
 	fill(tradeSecurityLabel, "证券etf")
-	requireText("正在读取证券名单…")
-	a.portfolio.etfs.err = errors.New("offline")
+	pending, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a.portfolio.form.search.pending = pending
 	view.Frame()
-	requireText("名单加载失败，点击重试")
-	a.portfolio.etfs = marketRead[[]market.Stock]{value: []market.Stock{
-		{Code: "159841", Name: "证券ETF天弘"}, {Code: etf.Code, Name: "证券ETF国泰"},
-	}}
+	requireText("正在搜索证券…")
+	a.portfolio.form.search = marketRead[[]market.Stock]{err: errors.New("offline")}
 	view.Frame()
+	requireText("搜索失败，点击重试")
+	funds := []market.Stock{{Code: "159841", Name: "证券ETF天弘"}, {Code: etf.Code, Name: "证券ETF国泰"}}
 	fill(tradeSecurityLabel, "证券")
+	a.portfolio.form.search = marketRead[[]market.Stock]{at: now, value: append([]market.Stock{stocks[2]}, funds...)}
+	view.Frame()
 	stockOption, stockOK := view.AccessByRole(ui.RoleListItem, "中信证券 · 600030")
 	etfOption, etfOK := view.AccessByRole(ui.RoleListItem, "证券ETF天弘 · 159841")
 	if !stockOK || !etfOK || stockOption.PosInSet >= etfOption.PosInSet {
 		t.Fatalf("expected stock before ETF in mixed search: %q", view.Texts())
 	}
 	fill(tradeSecurityLabel, "证券etf")
+	a.portfolio.form.search = marketRead[[]market.Stock]{at: now, value: funds}
+	view.Frame()
 	requireText("证券ETF国泰 · 512880")
 	view.Key(0, ui.KeyDown)
 	view.Key(0, ui.KeyDown)
@@ -540,6 +545,12 @@ func TestTradeUsesSecurityKindWithoutCatalog(t *testing.T) {
 			t.Fatalf("%q saved as %+v, want %+v", tc.input, trade.Instrument, tc.want)
 		}
 	}
+	a.portfolio.editTrade(portfolio.Trade{})
+	a.portfolio.form.code = "900901"
+	a.portfolio.form.quantity, a.portfolio.form.price = "100", "10"
+	if a.saveTrade() || a.portfolio.form.err != "请输入有效的 A 股、港股或场内 ETF 代码" {
+		t.Fatalf("out-of-scope B share was accepted: %s", a.portfolio.form.err)
+	}
 }
 
 func TestNewTradeUsesTimeOfSave(t *testing.T) {
@@ -570,30 +581,31 @@ func TestRefreshPreservesLatestQuoteOnFailure(t *testing.T) {
 	etf := market.Instrument{Kind: market.ETFKind, Code: "512880"}
 	now := time.Date(2026, 11, 25, 10, 0, 0, 0, market.Beijing)
 	quote := market.Quote{Open: 95_000, Minutes: []market.MinuteQuote{{At: now, Price: 100_000}}}
-	page.mergeQuotes([]market.Instrument{stock}, []quoteResult{{quote: quote}})
+	page.mergeQuote(stock, quoteResult{quote: quote}, true)
 	failed := errors.New("offline")
-	page.mergeQuotes([]market.Instrument{stock, etf}, []quoteResult{{err: failed}, {err: failed}})
+	page.mergeQuote(stock, quoteResult{err: failed}, true)
+	page.mergeQuote(etf, quoteResult{err: failed}, true)
 	if latest := page.quotes[stock].Latest(); latest.Price != 100_000 || !latest.At.Equal(now) {
 		t.Errorf("failed refresh lost quote: %+v", latest)
 	}
 	if page.quoteErrors[stock] != failed || page.quoteErrors[etf] != failed || page.quotes[etf].Latest().Price != 0 {
 		t.Fatalf("failures = %+v, quotes = %+v", page.quoteErrors, page.quotes)
 	}
-	page.mergeQuotes([]market.Instrument{stock}, []quoteResult{{quote: market.Quote{
+	page.mergeQuote(stock, quoteResult{quote: market.Quote{
 		Minutes: []market.MinuteQuote{{At: now.Add(-time.Minute), Price: 90_000}},
-	}}})
+	}}, true)
 	if page.quoteErrors[stock] != nil || page.quotes[stock].Latest().Price != 100_000 {
 		t.Errorf("older success replaced latest quote: %+v", page.quotes[stock])
 	}
-	page.mergeQuotes([]market.Instrument{stock}, []quoteResult{{quote: market.Quote{
+	page.mergeQuote(stock, quoteResult{quote: market.Quote{
 		Last: market.MinuteQuote{At: now.Add(time.Minute), Price: 101_000},
-	}}})
+	}}, true)
 	if got := page.quotes[stock]; got.Open != quote.Open || got.Latest().Price != 101_000 {
 		t.Errorf("same-day update did not retain the opening price: %+v", got)
 	}
-	page.mergeQuotes([]market.Instrument{stock}, []quoteResult{{quote: market.Quote{
+	page.mergeQuote(stock, quoteResult{quote: market.Quote{
 		Last: market.MinuteQuote{At: now.AddDate(0, 0, 1), Price: 102_000},
-	}}})
+	}}, true)
 	if got := page.quotes[stock]; got.Open != 0 || got.Latest().Price != 102_000 {
 		t.Errorf("next-day update kept the old opening price: %+v", got)
 	}
@@ -606,7 +618,9 @@ func TestPortfolioIntradaySplitColor(t *testing.T) {
 	}
 	defer ledger.Close()
 	day := time.Date(2026, 11, 25, 0, 0, 0, 0, market.Beijing)
-	at := func(h, m int) time.Time { return time.Date(day.Year(), day.Month(), day.Day(), h, m, 0, 0, market.Beijing) }
+	at := func(h, m int) time.Time {
+		return time.Date(day.Year(), day.Month(), day.Day(), h, m, 0, 0, market.Beijing)
+	}
 
 	cross := market.Instrument{Kind: market.StockKind, Code: "000001"}
 	singleUp := market.Instrument{Kind: market.StockKind, Code: "600030"}
@@ -701,6 +715,495 @@ func TestPortfolioIntradaySplitColor(t *testing.T) {
 			if r, g := countColors(flatBox.Bounds, int(flatBox.Bounds.Y), int(flatBox.Bounds.Y+flatBox.Bounds.H)); r != 0 || g != 0 {
 				t.Fatalf("flat chart on prev close should be neutral: red=%d, green=%d", r, g)
 			}
+		}
+	}
+}
+
+func TestTradeHistoryFilter(t *testing.T) {
+	dir := t.TempDir()
+	ledger, err := portfolio.Open(filepath.Join(dir, "trades.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+
+	base := time.Date(2026, 11, 20, 10, 0, 0, 0, market.Beijing)
+	agBank := market.Instrument{Kind: market.StockKind, Code: "601288"}
+	cmBank := market.Instrument{Kind: market.StockKind, Code: "600036"}
+	tencent := market.Instrument{Kind: market.StockKind, Code: "00700.HK", Currency: "HKD"}
+	etf := market.Instrument{Kind: market.ETFKind, Code: "512880"}
+	for i, item := range []portfolio.Trade{
+		{Instrument: agBank, Side: portfolio.Buy, Quantity: 100, Price: 45_000},
+		{Instrument: cmBank, Side: portfolio.Buy, Quantity: 200, Price: 360_000},
+		{Instrument: tencent, Name: "腾讯控股", Side: portfolio.Buy, Quantity: 100, Price: 4_100_000},
+		{Instrument: etf, Name: "证券ETF国泰", Side: portfolio.Buy, Quantity: 500, Price: 11_200},
+	} {
+		item.At = base.Add(time.Duration(i) * time.Minute)
+		if err := ledger.Upsert(item); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	a := &app{ctx: t.Context(), tab: portfolioTab, portfolio: portfolioPage{ledger: ledger, selected: -1}}
+	a.portfolio.setStockNames([]market.Stock{
+		{Code: "601288", Name: "农业银行"},
+		{Code: "600036", Name: "招商银行"},
+	})
+	a.portfolio.revalue(base.Add(time.Hour))
+	view := ui.NewTester(a.view, windowWidth, windowHeight)
+
+	click := func(label string) {
+		t.Helper()
+		if err := view.Click(label); err != nil {
+			t.Fatalf("click %q: %v\n%q", label, err, view.Texts())
+		}
+	}
+	setFilter := func(text string) {
+		t.Helper()
+		field, ok := view.AccessByRole(ui.RoleTextField, tradeHistoryFilterLabel)
+		if !ok || field.Bounds.W == 0 || field.Bounds.H == 0 {
+			t.Fatalf("missing filter field: %+v", field)
+		}
+		view.ClickAt(field.Bounds.X+field.Bounds.W/2, field.Bounds.Y+field.Bounds.H/2)
+		view.Key(ui.Cmd, ui.KeyA)
+		if text == "" {
+			view.Key(0, ui.KeyBackspace)
+		} else {
+			view.Type(text)
+		}
+	}
+
+	click("成交记录")
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		view.SetSize(size[0], size[1])
+		field, ok := view.AccessByRole(ui.RoleTextField, tradeHistoryFilterLabel)
+		if !ok || field.Offscreen || field.Bounds.X+field.Bounds.W > float32(size[0]) || field.Bounds.Y+field.Bounds.H > float32(size[1]) {
+			t.Fatalf("filter field unreachable at %v: %+v", size, field)
+		}
+		for _, btnLabel := range []string{"返回持仓", "新增成交"} {
+			btn, ok := view.AccessByRole(ui.RoleButton, btnLabel)
+			if !ok || btn.Offscreen || btn.Bounds.X+btn.Bounds.W > float32(size[0]) || btn.Bounds.Y+btn.Bounds.H > float32(size[1]) {
+				t.Fatalf("button %q unreachable at %v: %+v", btnLabel, size, btn)
+			}
+		}
+	}
+	view.SetSize(windowWidth, windowHeight)
+
+	cases := []struct {
+		query   string
+		status  string
+		present []string
+		absent  []string
+	}{
+		{
+			query:   "601",
+			status:  "共 1 条匹配成交",
+			present: []string{"农业银行 · 601288"},
+			absent:  []string{"招商银行 · 600036", "腾讯控股 · 00700.HK", "证券ETF国泰 · 512880"},
+		},
+		{
+			query:   "700",
+			status:  "共 1 条匹配成交",
+			present: []string{"腾讯控股 · 00700.HK"},
+			absent:  []string{"农业银行 · 601288", "招商银行 · 600036"},
+		},
+		{
+			query:   " etf ",
+			status:  "共 1 条匹配成交",
+			present: []string{"证券ETF国泰 · 512880"},
+			absent:  []string{"农业银行 · 601288", "腾讯控股 · 00700.HK"},
+		},
+		{
+			query:   "银行",
+			status:  "共 2 条匹配成交",
+			present: []string{"农业银行 · 601288", "招商银行 · 600036"},
+			absent:  []string{"腾讯控股 · 00700.HK", "证券ETF国泰 · 512880"},
+		},
+		{
+			query:   "农行",
+			status:  "共 1 条匹配成交",
+			present: []string{"农业银行 · 601288"},
+			absent:  []string{"招商银行 · 600036"},
+		},
+		{
+			query:   "证券国泰",
+			status:  "共 1 条匹配成交",
+			present: []string{"证券ETF国泰 · 512880"},
+			absent:  []string{"农业银行 · 601288"},
+		},
+	}
+	for _, tc := range cases {
+		setFilter(tc.query)
+		if !view.HasText(tc.status) {
+			t.Fatalf("query %q: expected status %q in %q", tc.query, tc.status, view.Texts())
+		}
+		for _, want := range tc.present {
+			if !view.HasText(want) {
+				t.Fatalf("query %q: missing %q in %q", tc.query, want, view.Texts())
+			}
+		}
+		for _, unwanted := range tc.absent {
+			if view.HasText(unwanted) {
+				t.Fatalf("query %q: unexpected %q in %q", tc.query, unwanted, view.Texts())
+			}
+		}
+	}
+
+	// Pure-digit non-contiguous query must not match across code digits.
+	setFilter("68")
+	if !view.HasText("没有匹配的成交记录") || view.HasText("农业银行 · 601288") {
+		t.Fatalf("expected empty match state for '68', got %q", view.Texts())
+	}
+
+	// Escape clears the active search query and restores all rows.
+	view.Key(0, ui.KeyEscape)
+	if a.portfolio.historyQuery != "" || !view.HasText("农业银行 · 601288") || !view.HasText("招商银行 · 600036") {
+		t.Fatalf("Escape did not clear filter: query=%q, texts=%q", a.portfolio.historyQuery, view.Texts())
+	}
+
+	// Filtering to a middle trade and editing/deleting operates on the matched trade ID.
+	setFilter("招行")
+	var cmTrade portfolio.Trade
+	for _, tr := range ledger.Trades() {
+		if tr.Instrument == cmBank {
+			cmTrade = tr
+			break
+		}
+	}
+	view.SetSize(minWindowWidth, minWindowHeight)
+	historyTable, ok := view.AccessByRole(ui.RoleTable, "成交记录")
+	if !ok {
+		t.Fatal("missing filtered trade history table")
+	}
+	view.Scroll(historyTable.Bounds.X+historyTable.Bounds.W/2, historyTable.Bounds.Y+historyTable.Bounds.H/2, 240, 0)
+	click(a.portfolio.tradeActionLabel(cmTrade))
+	click("修改")
+	qtyField, ok := view.AccessByRole(ui.RoleTextField, "数量（股 / 份）")
+	if !ok {
+		t.Fatal("missing quantity field in editor")
+	}
+	view.ClickAt(qtyField.Bounds.X+qtyField.Bounds.W/2, qtyField.Bounds.Y+qtyField.Bounds.H/2)
+	view.Key(ui.Cmd, ui.KeyA)
+	view.Type("300")
+	click("保存成交")
+	if a.portfolio.historyQuery != "招行" || !view.HasText("300") {
+		t.Fatalf("edit under filter lost query or updated wrong trade: query=%q, texts=%q", a.portfolio.historyQuery, view.Texts())
+	}
+
+	view.SetSize(windowWidth, windowHeight)
+	for _, tr := range ledger.Trades() {
+		if tr.Instrument == cmBank {
+			cmTrade = tr
+			break
+		}
+	}
+	click(a.portfolio.tradeActionLabel(cmTrade))
+	click("删除")
+	click("确认删除")
+	if len(ledger.Trades()) != 3 || !view.HasText("没有匹配的成交记录") {
+		t.Fatalf("delete under filter failed: trades=%+v, texts=%q", ledger.Trades(), view.Texts())
+	}
+
+	click("返回持仓")
+	click("成交记录")
+	if a.portfolio.historyQuery != "" || !view.HasText("农业银行 · 601288") || !view.HasText("腾讯控股 · 00700.HK") {
+		t.Fatalf("re-entering trade history should reset filter: query=%q, texts=%q", a.portfolio.historyQuery, view.Texts())
+	}
+}
+
+func TestHoldingsAndFavoritesContextMenus(t *testing.T) {
+	dir := t.TempDir()
+	ledger, err := portfolio.Open(filepath.Join(dir, "trades.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	watch, err := market.OpenWatch(filepath.Join(dir, "watch.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watch.Close()
+	settings := appSettings{path: filepath.Join(dir, "settings.json")}
+	rate, err := portfolio.ParseFeeRate("0.025")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.saveFile(settingsFile{FeeRate: rate.String()}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().In(market.Beijing).Truncate(time.Minute)
+	pingan := market.Stock{Code: "000001", Name: "平安银行", Exchange: "SZ"}
+	etf := market.Stock{Code: "512880", Name: "证券ETF国泰", Exchange: "SH"}
+	hkd := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Listed: "2004-06-16", Currency: "HKD"}
+	fav := market.Stock{Code: "600000", Name: "浦发银行", Exchange: "SH"}
+
+	for _, tr := range []portfolio.Trade{
+		{Instrument: pingan.Instrument(), Name: pingan.Name, Side: portfolio.Buy, At: now.AddDate(0, 0, -2), Quantity: 100, Price: 100_000},
+		{Instrument: etf.Instrument(), Name: etf.Name, Side: portfolio.Buy, At: now.AddDate(0, 0, -2), Quantity: 200, Price: 8_000},
+		{Instrument: hkd.Instrument(), Name: hkd.Name, Side: portfolio.Buy, At: now.AddDate(0, 0, -2), Quantity: 100, Price: 4_000_000},
+	} {
+		if err := ledger.Upsert(tr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, entry := range []market.WatchEntry{
+		{Stock: fav, Favorite: true, Rules: [2]market.PriceAlert{{Target: 115_000}}},
+		{Stock: etf, Favorite: true},
+		{Stock: hkd, Favorite: true, Rules: [2]market.PriceAlert{{Target: 4_205_000}}},
+	} {
+		if err := watch.Update(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	a := &app{
+		ctx:      t.Context(),
+		tab:      portfolioTab,
+		settings: settings,
+		market:   marketPage{watch: watch},
+		portfolio: portfolioPage{
+			ledger: ledger, selected: -1,
+			quotes: map[market.Instrument]market.Quote{
+				pingan.Instrument(): {PreviousClose: 100_000, Open: 101_000, Last: market.MinuteQuote{Price: 105_000, At: now}},
+				etf.Instrument():    {PreviousClose: 8_000, Open: 8_100, Last: market.MinuteQuote{Price: 8_200, At: now}},
+				hkd.Instrument():    {PreviousClose: 4_000_000, Open: 4_050_000, Last: market.MinuteQuote{Price: 4_100_000, At: now}},
+			},
+		},
+	}
+	a.portfolio.revalue(now)
+
+	view := ui.NewTester(a.view, windowWidth, windowHeight)
+	click := func(label string) {
+		t.Helper()
+		if err := view.Click(label); err != nil {
+			t.Fatalf("click %q: %v\n%q", label, err, view.Texts())
+		}
+	}
+	fill := func(label, text string) {
+		t.Helper()
+		field, ok := view.AccessByRole(ui.RoleTextField, label)
+		if !ok || field.Bounds.W == 0 || field.Bounds.H == 0 {
+			t.Fatalf("field %q not visible in %q", label, view.Texts())
+		}
+		view.ClickAt(field.Bounds.X+field.Bounds.W/2, field.Bounds.Y+field.Bounds.H/2)
+		view.Key(ui.Cmd, ui.KeyA)
+		view.Type(text)
+	}
+	requireButtonsVisible := func(size [2]int, labels ...string) {
+		t.Helper()
+		for _, label := range labels {
+			btn, ok := view.AccessByRole(ui.RoleButton, label)
+			if !ok || btn.Offscreen || btn.Bounds.Y+btn.Bounds.H > float32(size[1]) {
+				t.Fatalf("button %q out of bounds at %v: %+v", label, size, btn)
+			}
+		}
+	}
+
+	// Holdings list: right-click menu offers 新增成交 and 提醒; alert modal stays on holdings list.
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		view.SetSize(size[0], size[1])
+		if err := view.RightClick(pingan.Name); err != nil {
+			t.Fatalf("right click %s at %v: %v", pingan.Name, size, err)
+		}
+		if got := view.Menu(); !slices.Equal(got, []string{"新增成交", "提醒"}) {
+			t.Fatalf("holdings menu at %v = %v, want [新增成交 提醒]", size, got)
+		}
+		if err := view.ChooseMenuItem("提醒"); err != nil {
+			t.Fatal(err)
+		}
+		if a.tab != portfolioTab || a.portfolio.positions.detail != nil || !a.portfolio.positions.alerts.editingAlerts {
+			t.Fatalf("holdings alert did not open modal in place: tab=%d detail=%v alerts=%+v",
+				a.tab, a.portfolio.positions.detail, a.portfolio.positions.alerts)
+		}
+		if !view.HasText("价格提醒") || !view.HasText("平安银行 · 000001") || !view.HasText("涨到（元）") {
+			t.Fatalf("holdings alert modal missing expected labels at %v: %q", size, view.Texts())
+		}
+		requireButtonsVisible(size, "取消", "保存")
+		view.Key(0, ui.KeyEscape)
+		if a.portfolio.positions.alerts.editingAlerts || a.portfolio.positions.detail != nil {
+			t.Fatal("Escape did not close holdings alert modal in place")
+		}
+	}
+
+	view.SetSize(windowWidth, windowHeight)
+	if err := view.RightClick(pingan.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.ChooseMenuItem("提醒"); err != nil {
+		t.Fatal(err)
+	}
+	a.portfolio.positions.alerts.alertInput[market.AlertAbove] = "0"
+	view.Frame()
+	click("保存")
+	if !a.portfolio.positions.alerts.editingAlerts || a.portfolio.positions.alerts.alertFormError == "" {
+		t.Fatal("invalid holding alert price should stay open with error")
+	}
+	a.portfolio.positions.alerts.alertInput[market.AlertAbove] = "12.50"
+	a.portfolio.positions.alerts.openAlertInput[market.AlertAbove] = "4.5"
+	view.Frame()
+	click("保存")
+	entry := watch.Entry(pingan.Code)
+	if a.portfolio.positions.alerts.editingAlerts || !view.HasText("已保存提醒") ||
+		entry.Favorite || entry.Rules[market.AlertAbove].Target != 125_000 || entry.OpenRules[market.AlertAbove].Target != 45_000 {
+		t.Fatalf("holding alert save failed: editing=%v entry=%+v texts=%q",
+			a.portfolio.positions.alerts.editingAlerts, entry, view.Texts())
+	}
+
+	// Holdings HKD row: prefill 4-decimal price, preserve Favorite & Listed, and support trade modal.
+	click("CNY")
+	click("HKD")
+	if err := view.RightClick(hkd.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.ChooseMenuItem("提醒"); err != nil {
+		t.Fatal(err)
+	}
+	if a.portfolio.positions.alerts.alertInput[market.AlertAbove] != "420.5000" || !view.HasText("涨到（港元）") {
+		t.Fatalf("HK holding alert did not prefill: input=%q texts=%q", a.portfolio.positions.alerts.alertInput, view.Texts())
+	}
+	a.portfolio.positions.alerts.alertInput[market.AlertAbove] = "430.125"
+	view.Frame()
+	click("保存")
+	hkEntry := watch.Entry(hkd.Code)
+	if !hkEntry.Favorite || hkEntry.Stock.Listed != hkd.Listed || hkEntry.Rules[market.AlertAbove].Target != 4_301_250 {
+		t.Fatalf("HK holding alert did not preserve favorite metadata or save price: %+v", hkEntry)
+	}
+	if err := view.RightClick(hkd.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.ChooseMenuItem("新增成交"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := view.AccessByRole(ui.RoleTextField, "成交价（港元）"); !ok || a.portfolio.form.code != hkd.Code {
+		t.Fatalf("HK holding trade modal wrong defaults: form=%+v texts=%q", a.portfolio.form, view.Texts())
+	}
+	click("取消")
+
+	// resetMainOverlays closes list alert modals, and watchError surfaces cleanly.
+	click("HKD")
+	click("CNY")
+	if err := view.RightClick(etf.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.ChooseMenuItem("提醒"); err != nil {
+		t.Fatal(err)
+	}
+	if !a.portfolio.positions.alerts.editingAlerts || !view.HasText("证券ETF国泰 · 512880") {
+		t.Fatalf("ETF holding alert did not open: %q", view.Texts())
+	}
+	a.resetMainOverlays()
+	view.Frame()
+	if a.portfolio.positions.alerts.editingAlerts {
+		t.Fatal("resetMainOverlays did not close holdings alert modal")
+	}
+	a.market.watchError = errors.New("无法读取自选和提醒")
+	if err := view.RightClick(pingan.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.ChooseMenuItem("提醒"); err != nil {
+		t.Fatal(err)
+	}
+	if a.portfolio.positions.alerts.editingAlerts || !view.HasText("无法读取自选和提醒") {
+		t.Fatalf("watch error not shown on holdings list: editing=%v texts=%q", a.portfolio.positions.alerts.editingAlerts, view.Texts())
+	}
+	a.market.watchError = nil
+
+	// Favorites list: right-click menu offers 新增成交 and 提醒; both open modals in place at both window sizes.
+	click("自选")
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		view.SetSize(size[0], size[1])
+		if err := view.RightClick(fav.Name); err != nil {
+			t.Fatalf("right click favorite %s at %v: %v", fav.Name, size, err)
+		}
+		if got := view.Menu(); !slices.Equal(got, []string{"新增成交", "提醒"}) {
+			t.Fatalf("favorites menu at %v = %v, want [新增成交 提醒]", size, got)
+		}
+		if err := view.ChooseMenuItem("提醒"); err != nil {
+			t.Fatal(err)
+		}
+		if a.tab != favoritesTab || a.favorites.detail != nil || !a.favorites.alerts.editingAlerts ||
+			a.favorites.alerts.alertInput[market.AlertAbove] != "11.50" {
+			t.Fatalf("favorite alert did not open modal in place at %v: tab=%d detail=%v alerts=%+v",
+				size, a.tab, a.favorites.detail, a.favorites.alerts)
+		}
+		if !view.HasText("价格提醒") || !view.HasText("浦发银行 · 600000") {
+			t.Fatalf("favorite alert modal missing labels at %v: %q", size, view.Texts())
+		}
+		requireButtonsVisible(size, "取消", "保存")
+		click("取消")
+
+		if err := view.RightClick(fav.Name); err != nil {
+			t.Fatal(err)
+		}
+		if err := view.ChooseMenuItem("新增成交"); err != nil {
+			t.Fatal(err)
+		}
+		if a.tab != favoritesTab || a.favorites.detail != nil || !a.portfolio.editing ||
+			a.portfolio.form.code != fav.Code || a.portfolio.form.side != portfolio.Buy {
+			t.Fatalf("favorite trade modal did not open in place at %v: tab=%d detail=%v editing=%v form=%+v",
+				size, a.tab, a.favorites.detail, a.portfolio.editing, a.portfolio.form)
+		}
+		requireButtonsVisible(size, "取消", "保存成交")
+		view.Key(0, ui.KeyEscape)
+		if a.portfolio.editing || a.tab != favoritesTab {
+			t.Fatal("Escape did not close favorite trade modal in place")
+		}
+	}
+
+	// Favorites alert validation + save preserves Favorite flag.
+	view.SetSize(windowWidth, windowHeight)
+	if err := view.RightClick(fav.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.ChooseMenuItem("提醒"); err != nil {
+		t.Fatal(err)
+	}
+	a.favorites.alerts.openAlertInput[market.AlertBelow] = "100"
+	view.Frame()
+	click("保存")
+	if !a.favorites.alerts.editingAlerts || a.favorites.alerts.alertFormError == "" {
+		t.Fatal("invalid favorite open alert should stay open with error")
+	}
+	a.favorites.alerts.alertInput[market.AlertAbove] = "12.30"
+	a.favorites.alerts.openAlertInput[market.AlertBelow] = "3.5"
+	view.Frame()
+	click("保存")
+	favEntry := watch.Entry(fav.Code)
+	if a.favorites.alerts.editingAlerts || !view.HasText("已保存提醒") || !favEntry.Favorite ||
+		favEntry.Rules[market.AlertAbove].Target != 123_000 || favEntry.OpenRules[market.AlertBelow].Target != 35_000 {
+		t.Fatalf("favorite alert save failed: editing=%v entry=%+v texts=%q", a.favorites.alerts.editingAlerts, favEntry, view.Texts())
+	}
+
+	// Favorites trade save works for ETF and HKD without leaving favorites tab, and updates holdings.
+	for _, tc := range []struct {
+		target     string
+		instrument market.Instrument
+		priceField string
+		price      string
+		isETF      bool
+	}{
+		{etf.Name, etf.Instrument(), "成交价（元）", "0.85", true},
+		{hkd.Name, hkd.Instrument(), "成交价（港元）", "410", false},
+	} {
+		before := len(ledger.Trades())
+		if err := view.RightClick(tc.target); err != nil {
+			t.Fatalf("right click favorite %s: %v", tc.target, err)
+		}
+		if err := view.ChooseMenuItem("新增成交"); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasName := view.AccessByRole(ui.RoleTextField, "证券简称"); hasName != tc.isETF {
+			t.Fatalf("favorite %s ETF name field=%v, want %v", tc.target, hasName, tc.isETF)
+		}
+		fill("数量（股 / 份）", "100")
+		fill(tc.priceField, tc.price)
+		click("保存成交")
+		trades := ledger.Trades()
+		if a.tab != favoritesTab || a.portfolio.editing || !view.HasText("已保存成交") ||
+			len(trades) != before+1 || trades[len(trades)-1].Instrument != tc.instrument {
+			t.Fatalf("favorite trade save for %s failed: tab=%d editing=%v trades=%+v texts=%q",
+				tc.target, a.tab, a.portfolio.editing, trades, view.Texts())
 		}
 	}
 }

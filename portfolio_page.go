@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+	"unicode/utf8"
 
 	"adata/internal/market"
 	"adata/internal/portfolio"
@@ -19,19 +19,18 @@ type portfolioPage struct {
 	ledger      *portfolio.Ledger
 	ledgerError string
 	stockNames  map[string]string
-	etfs        marketRead[[]market.Stock]
 
-	snapshot     portfolio.Snapshot
-	currency     string
-	date         string
-	quotes       map[market.Instrument]market.Quote
-	quoteErrors  map[market.Instrument]error
-	refreshing   bool
-	refreshAgain bool
-	positions    stockBrowser
-	sort         ui.SortOrder
+	snapshot    portfolio.Snapshot
+	currency    string
+	date        string
+	quotes      map[market.Instrument]market.Quote
+	quoteErrors map[market.Instrument]error
+	refreshing  bool
+	positions   stockBrowser
+	sort        ui.SortOrder
 
 	showHistory   bool
+	historyQuery  string
 	history       ui.ListState
 	selected      int
 	historyError  string
@@ -42,9 +41,10 @@ type portfolioPage struct {
 }
 
 func (a *app) openPortfolio() {
+	a.portfolio.positions.notice, a.portfolio.positions.actionError = "", nil
 	a.refreshPortfolio()
 	if a.portfolio.ledger != nil {
-		a.withCatalog(nil)
+		a.loadLocalStocks()
 	}
 }
 
@@ -64,20 +64,32 @@ func (p *portfolioPage) openLedger() error {
 	return nil
 }
 
-func (a *app) openStockTrade(d *stockDetail) {
+func (a *app) startTrade(instrument market.Instrument, name string) error {
 	p := &a.portfolio
-	d.notice = ""
-	d.actionError = p.openLedger()
-	if d.actionError != nil {
-		return
+	if err := p.openLedger(); err != nil {
+		return err
 	}
 	p.revalue(time.Now())
+	if p.ledgerError != "" {
+		return errors.New(p.ledgerError)
+	}
 	p.editTrade(portfolio.Trade{
-		Instrument: d.stock.Instrument(),
-		Name:       d.stock.Name,
+		Instrument: instrument,
+		Name:       name,
 		Side:       portfolio.Buy,
 	})
-	a.withCatalog(nil)
+	a.loadLocalStocks()
+	return nil
+}
+
+func (a *app) openStockTrade(d *stockDetail) {
+	d.notice = ""
+	d.actionError = a.startTrade(d.stock.Instrument(), d.stock.Name)
+}
+
+func (a *app) openListTrade(b *stockBrowser, instrument market.Instrument, name string) {
+	b.notice = ""
+	b.actionError = a.startTrade(instrument, name)
 }
 
 func (p *portfolioPage) setStockNames(stocks []market.Stock) {
@@ -85,15 +97,6 @@ func (p *portfolioPage) setStockNames(stocks []market.Stock) {
 	for _, stock := range stocks {
 		p.stockNames[stock.Code] = stock.Name
 	}
-}
-
-func (p *portfolioPage) etfName(code string) string {
-	for _, fund := range p.etfs.value {
-		if fund.Code == code {
-			return fund.Name
-		}
-	}
-	return ""
 }
 
 func (p *portfolioPage) instrumentName(instrument market.Instrument, enteredName string) string {
@@ -106,13 +109,73 @@ func (p *portfolioPage) instrumentName(instrument market.Instrument, enteredName
 	return instrument.Code
 }
 
+func foldSearchQuery(s string) string {
+	return strings.ToUpper(strings.Join(strings.Fields(s), ""))
+}
+
+func isDigitsOnly(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func hasRuneSubsequence(text, query string) bool {
+	target, width := utf8.DecodeRuneInString(query)
+	for _, r := range text {
+		if r == target {
+			query = query[width:]
+			if query == "" {
+				return true
+			}
+			target, width = utf8.DecodeRuneInString(query)
+		}
+	}
+	return query == ""
+}
+
+func (p *portfolioPage) filterTrades(trades []portfolio.Trade) []portfolio.Trade {
+	query := foldSearchQuery(p.historyQuery)
+	if query == "" {
+		return trades
+	}
+	canonicalCode := market.SecurityByCode(strings.TrimSpace(p.historyQuery)).Code
+	digitsOnly := isDigitsOnly(query)
+	filtered := make([]portfolio.Trade, 0, len(trades))
+	for _, trade := range trades {
+		if p.matchTrade(trade, query, canonicalCode, digitsOnly) {
+			filtered = append(filtered, trade)
+		}
+	}
+	return filtered
+}
+
+func (p *portfolioPage) matchTrade(trade portfolio.Trade, query, canonicalCode string, digitsOnly bool) bool {
+	code := strings.ToUpper(trade.Instrument.Code)
+	if canonicalCode != "" && code == canonicalCode || strings.Contains(code, query) {
+		return true
+	}
+	displayName := foldSearchQuery(p.instrumentName(trade.Instrument, trade.Name))
+	rawName := foldSearchQuery(trade.Name)
+	if strings.Contains(displayName, query) || strings.Contains(rawName, query) ||
+		strings.Contains(displayName+"·"+code, query) {
+		return true
+	}
+	if digitsOnly {
+		return false
+	}
+	return strings.Contains(displayName+code, query) ||
+		displayName != code && hasRuneSubsequence(displayName, query) ||
+		rawName != "" && hasRuneSubsequence(rawName, query)
+}
+
 func (p *portfolioPage) rowStock(row portfolio.Row) market.Stock {
 	instrument := row.Instrument
 	name := row.Name
 	if instrument.Kind == market.StockKind && p.stockNames[instrument.Code] != "" {
 		name = p.stockNames[instrument.Code]
-	} else if name == "" && instrument.Kind == market.ETFKind {
-		name = p.etfName(instrument.Code)
 	}
 	return market.Stock{
 		Code: instrument.Code, Name: name,
@@ -137,96 +200,152 @@ func (p *portfolioPage) revalue(now time.Time) {
 	p.date = now.In(market.Beijing).Format(time.DateOnly)
 }
 
-type quoteResult struct {
-	quote market.Quote
-	err   error
-}
-
-func fetchQuotes(ctx context.Context, instruments []market.Instrument, query func(context.Context, market.Instrument) (market.Quote, error)) []quoteResult {
-	results := make([]quoteResult, len(instruments))
-	var queries sync.WaitGroup
-	workers := min(3, len(instruments))
-	for start := range workers {
-		queries.Go(func() {
-			for i := start; i < len(instruments) && ctx.Err() == nil; i += workers {
-				results[i].quote, results[i].err = query(ctx, instruments[i])
-			}
-		})
-	}
-	queries.Wait()
-	return results
-}
-
 func (a *app) refreshPortfolio() {
-	p := &a.portfolio
-	defer a.menuBar.invalidate()
-	if err := p.openLedger(); err != nil {
-		p.ledgerError = err.Error()
-		return
+	a.refreshListQuotes(holdingQuotes)
+}
+
+func sameSecurity(a, b market.Instrument) bool {
+	return a.Kind == b.Kind && a.Code == b.Code
+}
+
+func sameBeijingDay(a, b time.Time) bool {
+	return !a.IsZero() && !b.IsZero() &&
+		a.In(market.Beijing).Format(time.DateOnly) == b.In(market.Beijing).Format(time.DateOnly)
+}
+
+func equalFloatPtr(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
 	}
-	p.revalue(time.Now())
-	if p.ledgerError != "" {
-		return
+	return *a == *b
+}
+
+// mergeQuote combines a newer quote with previous state while preserving same-day fields
+// (such as opening price, intraday range, or minute series) when one source omits them.
+func mergeQuote(previous, incoming market.Quote) (market.Quote, bool) {
+	latest := incoming.Latest()
+	if latest.Price <= 0 || latest.At.IsZero() {
+		return previous, false
 	}
-	if p.refreshing {
-		p.refreshAgain = true
-		return
+	if previous.Currency != "" && incoming.Currency != "" && previous.Currency != incoming.Currency {
+		return incoming, true
 	}
-	if len(p.snapshot.Rows) == 0 || a.window == nil {
-		return
+	prevLatest := previous.Latest()
+	at, prevAt := latest.At, prevLatest.At
+	if at.Before(prevAt) {
+		if !sameBeijingDay(at, prevAt) {
+			return previous, false
+		}
+		merged := previous
+		changed := false
+		if merged.Currency == "" && incoming.Currency != "" {
+			merged.Currency = incoming.Currency
+			changed = true
+		}
+		if merged.Open <= 0 && incoming.Open > 0 {
+			merged.Open = incoming.Open
+			changed = true
+		}
+		if merged.PreviousClose <= 0 && incoming.PreviousClose > 0 {
+			merged.PreviousClose = incoming.PreviousClose
+			changed = true
+		}
+		if merged.High <= 0 && incoming.High > 0 {
+			merged.High = incoming.High
+			changed = true
+		}
+		if merged.Low <= 0 && incoming.Low > 0 {
+			merged.Low = incoming.Low
+			changed = true
+		}
+		if merged.Volume == nil && incoming.Volume != nil {
+			merged.Volume = incoming.Volume
+			changed = true
+		}
+		if merged.Amount == nil && incoming.Amount != nil {
+			merged.Amount = incoming.Amount
+			changed = true
+		}
+		if merged.Last.Price > 0 && len(incoming.Minutes) > 0 &&
+			sameBeijingDay(prevAt, incoming.Minutes[len(incoming.Minutes)-1].At) &&
+			(len(merged.Minutes) == 0 || incoming.Minutes[len(incoming.Minutes)-1].At.After(merged.Minutes[len(merged.Minutes)-1].At)) {
+			merged.Minutes = incoming.Minutes
+			merged.MinuteError = nil
+			changed = true
+		}
+		return merged, changed
 	}
-	instruments := make([]market.Instrument, 0, len(p.snapshot.Rows))
-	for _, row := range p.snapshot.Rows {
-		instruments = append(instruments, row.Instrument)
+
+	merged := incoming
+	if sameBeijingDay(at, prevAt) {
+		if merged.Currency == "" {
+			merged.Currency = previous.Currency
+		}
+		if merged.Open <= 0 {
+			merged.Open = previous.Open
+		}
+		if merged.PreviousClose <= 0 {
+			merged.PreviousClose = previous.PreviousClose
+		}
+		if merged.High <= 0 {
+			merged.High = previous.High
+		}
+		if merged.Low <= 0 {
+			merged.Low = previous.Low
+		}
+		if merged.Volume == nil {
+			merged.Volume = previous.Volume
+		}
+		if merged.Amount == nil {
+			merged.Amount = previous.Amount
+		}
+		if len(merged.Minutes) == 0 && len(previous.Minutes) > 0 &&
+			sameBeijingDay(at, previous.Minutes[len(previous.Minutes)-1].At) {
+			merged.Minutes = previous.Minutes
+		}
 	}
-	p.refreshing = true
-	go func() {
-		results := fetchQuotes(a.ctx, instruments, a.data.IntradayWithOpen)
-		if a.ctx.Err() != nil {
+	changed := !at.Equal(prevAt) ||
+		merged.Latest().Price != prevLatest.Price ||
+		merged.Open != previous.Open ||
+		merged.PreviousClose != previous.PreviousClose ||
+		merged.High != previous.High ||
+		merged.Low != previous.Low ||
+		!equalFloatPtr(merged.Volume, previous.Volume) ||
+		!equalFloatPtr(merged.Amount, previous.Amount) ||
+		!slices.Equal(merged.Minutes, previous.Minutes) ||
+		merged.Source != previous.Source ||
+		merged.Currency != previous.Currency ||
+		(merged.MinuteError != nil) != (previous.MinuteError != nil)
+	return merged, changed
+}
+
+func (a *app) knownQuote(instrument market.Instrument, skip *stockDetail) market.Quote {
+	var best market.Quote
+	combine := func(key market.Instrument, quote market.Quote) {
+		if quote.Currency == "" {
+			quote.Currency = key.Currency
+		}
+		if !sameSecurity(key, instrument) || !quote.MatchesCurrency(instrument) {
 			return
 		}
-		a.window.Update(func() {
-			if a.ctx.Err() != nil {
-				return
-			}
-			p.refreshing = false
-			p.mergeQuotes(instruments, results)
-			p.revalue(time.Now())
-			if p.refreshAgain {
-				p.refreshAgain = false
-				a.refreshPortfolio()
-			}
-			a.menuBar.invalidate()
-		})
-	}()
-}
-
-func (p *portfolioPage) mergeQuotes(instruments []market.Instrument, results []quoteResult) {
-	if p.quotes == nil {
-		p.quotes = make(map[market.Instrument]market.Quote)
-	}
-	if p.quoteErrors == nil {
-		p.quoteErrors = make(map[market.Instrument]error)
-	}
-	for i, instrument := range instruments {
-		result := results[i]
-		if result.err != nil {
-			p.quoteErrors[instrument] = result.err
-			continue
+		if best.Currency != "" && quote.Currency != "" && best.Currency != quote.Currency &&
+			!quote.Latest().At.After(best.Latest().At) {
+			return
 		}
-		previous := p.quotes[instrument]
-		at := result.quote.Latest().At
-		if !at.Before(previous.Latest().At) {
-			if result.quote.MinuteError != nil {
-				result.quote.Minutes = previous.Minutes
-			}
-			if result.quote.Open <= 0 {
-				result.quote.Open = previous.OpeningPriceOn(at)
-			}
-			p.quotes[instrument] = result.quote
-		}
-		delete(p.quoteErrors, instrument)
+		best, _ = mergeQuote(best, quote)
 	}
+	for key, quote := range a.portfolio.quotes {
+		combine(key, quote)
+	}
+	for key, result := range a.menuBar.quotes {
+		combine(key, result.quote)
+	}
+	for _, d := range []*stockDetail{a.market.detail, a.favorites.detail, a.portfolio.positions.detail} {
+		if d != nil && d != skip {
+			combine(d.stock.Instrument(), d.quote.value)
+		}
+	}
+	return best
 }
 
 const (
@@ -261,12 +380,25 @@ type tradeForm struct {
 	err                      string
 	selected                 tradeSecurity
 	lookup                   marketRead[market.Stock]
+	searchQuery              string
+	search                   marketRead[[]market.Stock]
+	cancelSearch             context.CancelFunc
+}
+
+func (f *tradeForm) resetSearch(query string) {
+	if f.cancelSearch != nil {
+		f.cancelSearch()
+		f.cancelSearch = nil
+	}
+	f.searchQuery = query
+	f.search = marketRead[[]market.Stock]{}
 }
 
 func (p *portfolioPage) editTrade(trade portfolio.Trade) {
 	if trade.Side == "" {
 		trade.Side = portfolio.Buy
 	}
+	p.form.resetSearch("")
 	p.form = tradeForm{
 		id: trade.ID, side: trade.Side,
 		code:     trade.Instrument.Code,
@@ -332,23 +464,23 @@ func (a *app) resolveTradeSecurity(locals map[string]tradeSecurity) tradeSecurit
 		if security.Code == "" {
 			security.Instrument = parsed.Instrument()
 			security.Code = code
-			if parsed.Code == "" && p.etfName(code) != "" {
-				security.Kind = market.ETFKind
-			}
+		}
+	}
+	if i := slices.IndexFunc(f.search.value, func(stock market.Stock) bool { return stock.Code == code }); i >= 0 {
+		match := f.search.value[i]
+		if security.name == "" {
+			security.name = match.Name
+		}
+		if security.Currency == "" {
+			security.Currency = match.Currency
 		}
 	}
 	if security.Kind == market.ETFKind {
 		if name := strings.TrimSpace(f.name); name != "" {
 			security.name = name
-		} else if security.name == "" {
-			security.name = p.etfName(code)
 		}
-	} else if name := p.stockNames[code]; name != "" {
-		security.name = name
-	} else if security.name == "" && parsed.Exchange == "HK" {
-		if i := slices.IndexFunc(a.market.hkCatalog.value, func(stock market.Stock) bool { return stock.Code == code }); i >= 0 {
-			security.name = a.market.hkCatalog.value[i].Name
-		}
+	} else if security.name == "" {
+		security.name = p.stockNames[code]
 	}
 	return security
 }
@@ -357,6 +489,9 @@ func (f tradeForm) trade(security tradeSecurity) (portfolio.Trade, error) {
 	trade := portfolio.Trade{ID: f.id, Side: f.side, Instrument: security.Instrument, Name: security.name}
 	if err := trade.Instrument.Validate(); err != nil {
 		return portfolio.Trade{}, err
+	}
+	if trade.ID == 0 && market.SecurityByCode(trade.Instrument.Code).Code == "" {
+		return portfolio.Trade{}, errors.New("请输入有效的 A 股、港股或场内 ETF 代码")
 	}
 	var err error
 	if trade.ID != 0 {
@@ -394,6 +529,10 @@ func (a *app) saveTrade() bool {
 	if isHK && p.form.id == 0 {
 		for _, previous := range slices.Backward(p.ledger.Trades()) {
 			if previous.Instrument.Code == security.Code {
+				if market.ValidCurrency(security.Currency) && security.Currency != previous.Instrument.Currency {
+					p.form.err = "证券交易币种与历史成交不一致"
+					return false
+				}
 				security.Instrument = previous.Instrument
 				if security.name == "" {
 					security.name = previous.Name
@@ -450,6 +589,7 @@ func (a *app) saveTrade() bool {
 		return false
 	}
 	p.editing = false
+	p.form.resetSearch("")
 	p.historyError = ""
 	a.refreshPortfolio()
 	return true

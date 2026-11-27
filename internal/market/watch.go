@@ -28,6 +28,13 @@ const (
 	OpenPercentRule
 )
 
+type PercentBase string
+
+const (
+	AlertBaseOpen          PercentBase = ""
+	AlertBasePreviousClose PercentBase = "previous_close"
+)
+
 type AlertID struct {
 	Kind      AlertKind
 	Direction int
@@ -39,10 +46,18 @@ type PriceAlert struct {
 }
 
 type WatchEntry struct {
-	Stock     Stock         `json:"stock"`
-	Favorite  bool          `json:"favorite,omitempty"`
-	Rules     [2]PriceAlert `json:"price_alerts"`
-	OpenRules [2]PriceAlert `json:"open_alerts,omitzero"`
+	Stock       Stock         `json:"stock"`
+	Favorite    bool          `json:"favorite,omitempty"`
+	Rules       [2]PriceAlert `json:"price_alerts"`
+	OpenRules   [2]PriceAlert `json:"open_alerts,omitzero"`
+	PercentBase PercentBase   `json:"percent_base,omitempty"`
+}
+
+func (e WatchEntry) HitBasePrice(hit MinuteQuote) int64 {
+	if e.PercentBase == AlertBasePreviousClose {
+		return hit.PreviousClose
+	}
+	return hit.Open
 }
 
 func (e WatchEntry) valid() bool {
@@ -51,6 +66,9 @@ func (e WatchEntry) valid() bool {
 		return false
 	}
 	if stock.Exchange == "HK" && !ValidCurrency(e.Stock.Currency) {
+		return false
+	}
+	if e.PercentBase != AlertBaseOpen && e.PercentBase != AlertBasePreviousClose {
 		return false
 	}
 	for _, rule := range e.Rules {
@@ -65,14 +83,14 @@ func (e WatchEntry) valid() bool {
 		if rule.Target < 0 || rule.Target%(PriceScale/100) != 0 || (i == AlertBelow && rule.Target >= 100*PriceScale) {
 			return false
 		}
-		if rule.Hit != nil && (rule.Target == 0 || rule.Hit.At.IsZero() || rule.Hit.Price <= 0 || rule.Hit.Open <= 0) {
+		if rule.Hit != nil && (rule.Target == 0 || rule.Hit.At.IsZero() || rule.Hit.Price <= 0 || e.HitBasePrice(*rule.Hit) <= 0) {
 			return false
 		}
 	}
 	return true
 }
 
-func (e WatchEntry) HasActiveOpenRule() bool {
+func (e WatchEntry) HasActivePercentRule() bool {
 	for _, rule := range e.OpenRules {
 		if rule.Target > 0 && rule.Hit == nil {
 			return true
@@ -81,8 +99,16 @@ func (e WatchEntry) HasActiveOpenRule() bool {
 	return false
 }
 
+func (e WatchEntry) HasActiveOpenRule() bool {
+	return e.PercentBase == AlertBaseOpen && e.HasActivePercentRule()
+}
+
+func (e WatchEntry) HasActivePreviousCloseRule() bool {
+	return e.PercentBase == AlertBasePreviousClose && e.HasActivePercentRule()
+}
+
 func (e WatchEntry) hasActiveRule() bool {
-	if e.HasActiveOpenRule() {
+	if e.HasActivePercentRule() {
 		return true
 	}
 	for _, rule := range e.Rules {
@@ -117,14 +143,22 @@ func (e *WatchEntry) ApplyQuote(now time.Time, quote Quote) []AlertID {
 			hits = append(hits, AlertID{Kind: PriceRule, Direction: direction})
 		}
 	}
-	if open := quote.OpeningPriceOn(now); open > 0 {
+	base := quote.OpeningPriceOn(now)
+	if e.PercentBase == AlertBasePreviousClose {
+		base = quote.PreviousClose
+	}
+	if base > 0 {
 		for direction, rule := range e.OpenRules {
 			if rule.Target <= 0 || rule.Hit != nil {
 				continue
 			}
-			if openChangeReached(latest.Price, open, direction, rule.Target) {
+			if openChangeReached(latest.Price, base, direction, rule.Target) {
 				hit := latest
-				hit.Open = open
+				if e.PercentBase == AlertBasePreviousClose {
+					hit.PreviousClose = base
+				} else {
+					hit.Open = base
+				}
 				e.OpenRules[direction].Hit = &hit
 				hits = append(hits, AlertID{Kind: OpenPercentRule, Direction: direction})
 			}
