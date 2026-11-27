@@ -1,57 +1,55 @@
 # SwimUpstream
 
-macOS A 股与港股行情工具，支持沪深京 A 股及场内 ETF。A 股报价来自新浪财经，港股报价、两地分时和简称搜索来自腾讯行情。桌面窗口使用 MyGo 原生 UI。 [MyGo](https://github.com/egoist/mygo) · [Stockbar 数据来源参考](https://github.com/VGEAREN/Stockbar/blob/v1.4.0/README_CN.md#L93-L106)
+跨平台（macOS / Windows）A 股、港股与场内 ETF 桌面行情和持仓管理工具，采用原生桌面界面。
 
-页面和控件遵循 [SwimUpstream 全局 UI 规范](docs/UI_GUIDELINES.md)。
+## 主要功能
 
-## 启动
+### 行情浏览与搜索
+- **多市场覆盖**：支持沪深京 A 股、港股及场内 ETF 行情查看。
+- **快捷搜索**：支持按证券代码或简称搜索，自动记录最近搜索历史，方便快速切换。
+- **热度排名**：查看市场热门股票排名列表，支持一键刷新并直达个股详情。
 
-在项目目录用 Go 1.27.4 和 uv 执行以下命令。uv 会用 Python 3.12 创建项目的 `.venv`。
+### 多周期图表与技术分析
+- **全周期走势**：支持分时、五日、日 K、周 K、月 K、季 K、年 K 及 1 / 5 / 15 / 30 / 60 / 120 分钟线。
+- **复权与缩放**：支持前复权、后复权与不复权切换（港股支持前复权与不复权），支持 K 线缩放和十字光标查看明细。
+- **技术指标**：内置 MA（5 / 10 / 30 / 60）、BOLL、成交量、MAVOL5 与 MACD 指标，可按需开关。
+- **盘口与历史分时回放**：分时图支持五档盘口展示（支持成交量 / 成交额切换与收起）；日 K 线支持选取历史交易日回放当日分时走势。
 
-```sh
-uv sync --locked
-go tool mygo dev
-```
+### 个股深度分析
+- **板块分析**：展示所属行业与概念板块涨跌表现，点击板块可下钻查看成分股并跳转对应标的。
+- **资金分析**：展示当日主力与各类资金流向分布、分时资金趋势、近期日度资金净流入及融资融券变化。
+- **龙虎榜**：查看历史龙虎榜日期与买卖前五席位明细，支持点击营业部查看席位近期上榜记录。
+- **热度与涨停分析**：查看个股 30 日 / 90 日 / 全部周期的人气排名曲线，以及近期涨停复盘记录。
+- **公司概览**：提供基本信息、财务分析、股本股东、题材概念与公司公告五个维度视图。
 
-## 数据源与可选配置
+### 自选管理与价格提醒
+- **自选列表**：一键添加或移除自选标的，自动刷新最新报价、涨跌幅与分时迷你走势。
+- **价格与涨跌幅提醒**：支持设置「涨到」「跌到」目标价以及「较今开涨」「较今开跌」百分比提醒；满足条件时触发系统通知，并支持确认或重新启用规则。
 
-港股可按简称、`00700.HK` 或 `00700` 搜索，交易币种由腾讯报价确认。查报价、查分时、搜索和录入成交可以直接使用。在线搜索不可用时，可通过本地名单、持仓和自选找到已有证券。
+### 持仓与成交记账
+- **成交管理**：支持录入、编辑、删除股票与场内 ETF 买卖成交记录，支持按代码或名称筛选交易流水。
+- **成本与盈亏核算**：按移动平均法自动计算持仓成本、持仓市值、总盈亏与当日盈亏，支持港股多币种分组切换。
+- **费率与交割单识别**：支持在「设置」中配置佣金费率并自动计费，支持导入 PDF、PNG 或 JPG 交割单本地识别佣金费率。
 
-日、周、月 K 线优先用腾讯，年 K 由月 K 聚合。腾讯缺少所选复权周期或有效历史时，依次尝试 FinShare、长桥 OpenAPI 和 AData，港股使用前两级。五日及分钟周期从原有 5 分钟 K 线渠道读取历史。 [FinShare](https://github.com/finvfamily/finshare) · [长桥 Go SDK](https://github.com/longbridge/openapi-go) · [AData](https://github.com/1nchaos/adata)
+### 菜单栏常驻概览（macOS）
+- **快速看盘**：点击 macOS 菜单栏图标即可查看总市值、当日盈亏、持仓和自选实时行情；关闭主窗口后可随时从菜单栏或 Dock 重新唤起。
+- **状态栏实时价格**：支持在「设置」中将菜单栏图标切换为 1–2 只关注股票的实时价格显示，并根据涨跌自动着色。
 
-在长桥开发者中心开通 OpenAPI，获取用于行情查询的 App Key、App Secret 和 Access Token。在 `~/Library/Application Support/SwimUpstream/longbridge.toml` 填写以下配置，设为仅当前用户可读，然后重启 SwimUpstream。终端启动也支持 `LONGBRIDGE_APP_KEY`、`LONGBRIDGE_APP_SECRET`、`LONGBRIDGE_ACCESS_TOKEN` 环境变量。 [开通说明](https://open.longbridge.com/zh-CN/docs)
+## 下载与安装
 
-```toml
-[longbridge]
-app_key = "你的 App Key"
-app_secret = "你的 App Secret"
-access_token = "你的 Access Token"
-```
+前往 [GitHub Releases](https://github.com/KeepDreamHCQ/SwimUpstream-mygo/releases) 下载对应平台安装包：
 
-「设置」显示长桥配置状态。长桥用于港股交易日历、财报和部分 K 线回退。
+- **macOS（Apple Silicon / Intel 通用）**：下载 `swimupstream-1.0.0-macos-universal.dmg`，打开后将 `SwimUpstream.app` 拖入「应用程序」文件夹即可使用。
+- **Windows（64 位）**：下载 `swimupstream-1.0.0-windows-amd64.zip`，解压后运行 `SwimUpstream.exe`。
 
-A 股支持六位代码和带交易所后缀的写法。资金、龙虎榜和财务摘要优先用 FinShare，失败时用 AData。板块、热度和 A 股交易日历由 AData 提供。
-
-股票详情与热度排名将 K 线、分时、板块、资金、龙虎榜、热度、财报与港股币种缓存在 `~/Library/Application Support/SwimUpstream/stock-details/`（最多保留最近 64 只股票）。每次刷新报价都会重新查询最新价、单日最高和单日最低。
-
-在股票详情可加自选，或设置「涨到」「跌到」价格提醒与「较今开涨」「较今开跌」百分比提醒。自选、阈值和触发记录保存在 `~/Library/Application Support/SwimUpstream/watch.json`。SwimUpstream 运行时，每分钟检查当前交易时段内的报价，只接受两分钟内的成交价格。触发后发送带「我知道了」按钮的系统通知，每两分钟重新发送，直到确认或调整规则。港股提醒通过长桥交易日历核对休市和半日市。每条规则触发一次，可在「提醒」面板重新启用。
-
-在「持仓」中录入股票或场内 ETF 成交。港股按交易币种记账，多币种持仓可切换查看对应的市值和盈亏。成交记录保存在 `~/Library/Application Support/SwimUpstream/trades.json`。持仓成本采用移动平均法，买入手续费计入成本，当日盈亏同时计入当日买卖和手续费。
-
-在右上角「设置」中填写服务费率。也可选择 PDF、PNG 或 JPG 交割单，在本机识别券商佣金费率，核对后保存。费率保存在 `~/Library/Application Support/SwimUpstream/settings.json`。新增成交按成交金额和费率自动计费，金额四舍五入到分。
-
-进入持仓页、保存成交或点击「刷新」会查询分时行情。旧报价带有时间戳，缺少计算所需行情的金额显示为 `—`。
-
-点击 macOS 菜单栏的 SwimUpstream 图标可查看市值、盈亏、持仓和自选行情。持仓和自选的展开状态保存在 `~/Library/Application Support/SwimUpstream/menu_bar.json`。关闭主窗口后，可从面板或 Dock 重新打开主窗口。按 ⌘Q 退出应用。
-
-## 验证与构建
+## 本地开发与构建
 
 ```sh
 go test ./...
-.venv/bin/python -I internal/market/bridge.py series 601288 2026-01-05 2026-01-09 1 1
-go tool mygo build -skip-dmg
+go tool mygo dev
+go tool mygo build -platform darwin/universal,windows/amd64 -skip-installer
 ```
 
-本机 `.app` 位于 `build/` 的平台目录内，从那里打开时会使用项目的 `.venv` 调用 AData 和 FinShare。
+## 开源协议
 
-项目使用兼容 Apple Silicon 的 `mini-racer`，并在子进程中为 AData 2.9.5 保留旧的模块导入名。 [mini-racer 安装包](https://pypi.org/project/mini-racer/0.14.1/)
+本项目基于 [MIT License](LICENSE) 开源。
