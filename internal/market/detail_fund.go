@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -28,7 +29,10 @@ type FundToday struct {
 
 type FundIntradayPoint struct {
 	Time          string   `json:"time"`
+	Date          string   `json:"date,omitempty"`
 	MainNetInflow float64  `json:"main_net_inflow"`
+	MainInflow    *float64 `json:"main_inflow,omitempty"`
+	MainOutflow   *float64 `json:"main_outflow,omitempty"`
 	Price         *float64 `json:"price,omitempty"`
 	ChangePercent float64  `json:"change_percent"`
 }
@@ -73,6 +77,17 @@ func formatFundMinuteTime(raw string) string {
 	return raw
 }
 
+func formatFundMinuteDate(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if len(raw) >= 10 && raw[4] == '-' && raw[7] == '-' {
+		return raw[:10]
+	}
+	if len(raw) >= 8 && numericCode(raw[:8]) {
+		return formatCompactDate(raw[:8])
+	}
+	return ""
+}
+
 func (d Data) FundAnalysis(ctx context.Context, stock Stock) (FundAnalysis, error) {
 	if stock.Code == "" {
 		return FundAnalysis{}, errSecurityNotFound
@@ -106,6 +121,8 @@ func (d Data) FundAnalysis(ctx context.Context, stock Stock) (FundAnalysis, erro
 				MinList []struct {
 					Time          string          `json:"time"`
 					MainNetInflow json.RawMessage `json:"MainNetInflow"`
+					MainInflow    json.RawMessage `json:"MainInflow"`
+					MainOutflow   json.RawMessage `json:"MainOutflow"`
 					Price         json.RawMessage `json:"Price"`
 				} `json:"minList"`
 			} `json:"todayFundTrend"`
@@ -189,7 +206,10 @@ func (d Data) FundAnalysis(ctx context.Context, stock Stock) (FundAnalysis, erro
 				}
 				result.Intraday = append(result.Intraday, FundIntradayPoint{
 					Time:          formatFundMinuteTime(pt.Time),
+					Date:          formatFundMinuteDate(pt.Time),
 					MainNetInflow: inflow,
+					MainInflow:    rawFloatPtr(pt.MainInflow),
+					MainOutflow:   rawFloatPtr(pt.MainOutflow),
 					Price:         price,
 					ChangePercent: pct,
 				})
@@ -322,5 +342,69 @@ func (d Data) tencentMargin(ctx context.Context, stock Stock) ([]MarginPoint, er
 		})
 	}
 	slices.SortFunc(out, func(a, b MarginPoint) int { return strings.Compare(a.Date, b.Date) })
+	return out, nil
+}
+
+// DailyMainFlow fetches up to ~120 trading days of daily main-force net inflow
+// from EastMoney (supporting A-shares, ETFs, and HK stocks).
+func (d Data) DailyMainFlow(ctx context.Context, stock Stock) ([]FundDailyPoint, error) {
+	if stock.Code == "" {
+		return nil, errSecurityNotFound
+	}
+	if canonical := SecurityByCode(stock.Code); canonical.Code != "" {
+		stock = canonical
+	}
+	secid := eastmoneySecID(stock)
+	if secid == "" {
+		return nil, errSecurityNotFound
+	}
+	params := url.Values{
+		"lmt":     {"0"},
+		"klt":     {"101"},
+		"secid":   {secid},
+		"fields1": {"f1,f2,f3,f7"},
+		"fields2": {"f51,f52,f53,f54,f55,f56"},
+		"ut":      {"b2884a393a59ad64002292a3e90d46a5"},
+	}
+	endpoint := "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get?" + params.Encode()
+	body, err := d.publicGetWithTimeout(ctx, detailReadTimeout, "东方财富", endpoint, "https://quote.eastmoney.com/")
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Data *struct {
+			Klines []string `json:"klines"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil || resp.Data == nil {
+		return nil, errors.New("东方财富资金流格式无效")
+	}
+	byDate := make(map[string]FundDailyPoint, len(resp.Data.Klines))
+	for _, row := range resp.Data.Klines {
+		parts := strings.Split(row, ",")
+		if len(parts) < 2 {
+			continue
+		}
+		date := formatCompactDate(parts[0])
+		if len(date) != len(time.DateOnly) {
+			continue
+		}
+		if _, parseErr := time.ParseInLocation(time.DateOnly, date, Beijing); parseErr != nil {
+			continue
+		}
+		net := finiteNumber(parts[1])
+		if net == nil {
+			continue
+		}
+		byDate[date] = FundDailyPoint{Date: date, MainNetIn: *net}
+	}
+	if len(byDate) == 0 {
+		return nil, errors.New("东方财富未返回有效资金流向")
+	}
+	out := make([]FundDailyPoint, 0, len(byDate))
+	for _, pt := range byDate {
+		out = append(out, pt)
+	}
+	slices.SortFunc(out, func(a, b FundDailyPoint) int { return strings.Compare(a.Date, b.Date) })
 	return out, nil
 }

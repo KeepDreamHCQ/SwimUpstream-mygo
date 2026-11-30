@@ -142,7 +142,7 @@ func TestPlateFundBillboardHotRankLimitUpOverviewProviders(t *testing.T) {
 		case strings.Contains(path, "fundflow/hsfundtab"):
 			return jsonResponse(`{"code":0,"data":{
 				"todayFundFlow":{"mainNetIn":125000000,"mainIn":500000000,"mainInRate":35.5,"mainOut":375000000,"mainOutRate":26.6,"retailIn":250000000,"retailInRate":17.7,"retailOut":285000000,"retailOutRate":20.2,"summary":{"s0":"主力净流入市场排名 12 / 5100，占流通市值 0.15%"}},
-				"todayFundTrend":{"minList":[{"time":"202611260931","MainNetInflow":10000000,"Price":1500},{"time":"202611260932","MainNetInflow":25000000,"Price":1515}]},
+				"todayFundTrend":{"minList":[{"time":"202611260931","MainNetInflow":10000000,"MainInflow":45000000,"MainOutflow":35000000,"Price":1500},{"time":"202611260932","MainNetInflow":25000000,"MainInflow":80000000,"MainOutflow":55000000,"Price":1515}]},
 				"fiveDayFundFlow":{"fiveDayMainNetIn":320000000,"DayMainNetInList":[{"date":"20261124","mainNetIn":100000000},{"date":"20261125","mainNetIn":95000000},{"date":"20261126","mainNetIn":125000000}]},
 				"historyFundFlow":{"oneDayKlineList":[{"date":"20261125","mainNetIn":95000000,"price":1490},{"date":"20261126","mainNetIn":125000000,"price":1510}]}
 			}}`), nil
@@ -196,6 +196,11 @@ func TestPlateFundBillboardHotRankLimitUpOverviewProviders(t *testing.T) {
 	if err != nil || fund.Today == nil || fund.Today.MarketRank != "12/5100" || fund.Today.FloatShare != "0.15%" || fund.StreakDays != 2 || len(fund.Margin) != 1 {
 		t.Fatalf("unexpected fund analysis: %+v, err=%v", fund, err)
 	}
+	if len(fund.Intraday) != 2 || fund.Intraday[0].Date != "2026-11-26" || fund.Intraday[0].Time != "09:31" ||
+		fund.Intraday[0].MainInflow == nil || *fund.Intraday[0].MainInflow != 45000000 ||
+		fund.Intraday[0].MainOutflow == nil || *fund.Intraday[0].MainOutflow != 35000000 {
+		t.Fatalf("unexpected fund intraday points: %+v", fund.Intraday)
+	}
 	dates, err := feed.BillboardDates(t.Context(), stock.Code)
 	if err != nil || len(dates) != 1 || dates[0].Date != "2026-11-26" {
 		t.Fatalf("unexpected billboard dates: %+v, err=%v", dates, err)
@@ -235,5 +240,53 @@ func TestPlateFundBillboardHotRankLimitUpOverviewProviders(t *testing.T) {
 	fbHot, err := fallbackFeed.StockHotRank(t.Context(), stock.Code)
 	if err != nil || fbHot.Source != "ths" || fbHot.Current == nil || fbHot.Current.Rank != 7 || fbHot.Current.Tag != "白酒龙头" {
 		t.Fatalf("unexpected ths fallback hot rank: %+v, err=%v", fbHot, err)
+	}
+}
+
+func TestDailyMainFlow(t *testing.T) {
+	var gotSecIDs []string
+	feed := publicTestFeed(t, func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "push2his.eastmoney.com" || req.URL.Path != "/api/qt/stock/fflow/daykline/get" {
+			t.Fatalf("unexpected request: %s", req.URL)
+		}
+		secid := req.URL.Query().Get("secid")
+		gotSecIDs = append(gotSecIDs, secid)
+		switch secid {
+		case "1.600519", "1.510300", "116.00700":
+			return jsonResponse(`{"data":{"klines":[
+				"2026-11-27,-99238944.0,-393239.0,99632176.0,-22303072.0,-76935872.0",
+				"bad-date,100",
+				"2026-11-26,not-a-number",
+				"2026-11-25,125000000.0,0,0,0,0",
+				"2026-11-27,-88000000.0,0,0,0,0"
+			]}}`), nil
+		default:
+			return jsonResponse(`{"data":{"klines":[]}}`), nil
+		}
+	})
+
+	cases := []struct {
+		stock     Stock
+		wantSecID string
+	}{
+		{StockByCode("600519"), "1.600519"},
+		{Stock{Code: "510300", Name: "沪深300ETF", Exchange: "SH"}, "1.510300"},
+		{Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK"}, "116.00700"},
+	}
+	for _, tc := range cases {
+		rows, err := feed.DailyMainFlow(t.Context(), tc.stock)
+		if err != nil {
+			t.Fatalf("DailyMainFlow(%s) failed: %v", tc.stock.Code, err)
+		}
+		if len(rows) != 2 || rows[0].Date != "2026-11-25" || rows[0].MainNetIn != 125000000 ||
+			rows[1].Date != "2026-11-27" || rows[1].MainNetIn != -88000000 {
+			t.Fatalf("DailyMainFlow(%s) = %+v", tc.stock.Code, rows)
+		}
+	}
+	if len(gotSecIDs) != 3 || gotSecIDs[0] != "1.600519" || gotSecIDs[1] != "1.510300" || gotSecIDs[2] != "116.00700" {
+		t.Fatalf("unexpected secids: %v", gotSecIDs)
+	}
+	if _, err := feed.DailyMainFlow(t.Context(), Stock{Code: "000001", Exchange: "SZ"}); err == nil {
+		t.Fatal("expected error for empty klines")
 	}
 }

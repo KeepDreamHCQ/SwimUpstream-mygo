@@ -29,6 +29,7 @@ type app struct {
 	menuBar     menuBar
 	listRefresh listQuoteRefresh
 	detailCache stockDetailCache
+	shIndex     shanghaiIndexState
 	chartPlot   ui.Handle
 
 	windowHasShown  bool
@@ -49,18 +50,20 @@ func (a *app) view(c *ui.Context) {
 	prefs := c.Preferences()
 	prefs.Accent = ui.Transparent
 	c.SetTheme(theme.controls.WithPreferences(prefs))
-	ui.Column(c).Fill().Gap(spaceLG).Padding(spaceLG, spaceXL, spaceXL).
+	ui.Column(c).Fill().
 		LinearGradient(ui.LinearGradient{From: theme.top, To: c.Theme().Background, Angle: 180, End: 0.66}).
 		Children(func() {
 			a.navigation(c)
-			switch a.tab {
-			case favoritesTab:
-				a.favoritesView(c)
-			case portfolioTab:
-				a.portfolioView(c)
-			default:
-				a.marketView(c)
-			}
+			ui.Column(c).FillWidth().Grow(1).MinHeight(0).Gap(spaceLG).Padding(spaceLG, spaceXL, spaceXL).Children(func() {
+				switch a.tab {
+				case favoritesTab:
+					a.favoritesView(c)
+				case portfolioTab:
+					a.portfolioView(c)
+				default:
+					a.marketView(c)
+				}
+			})
 			a.settingsView(c)
 		})
 }
@@ -119,6 +122,7 @@ func main() {
 			TitleBarStyle: mygo.TitleBarHiddenInset, BackgroundColor: bg,
 			Content: ui.View(a.view),
 		})
+		a.window.SetWindowButtonsTheme(mygo.ThemeDark)
 		a.window.OnClosed(func() {
 			cancel()
 			a.market.history.close()

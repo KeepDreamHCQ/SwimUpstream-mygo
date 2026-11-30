@@ -286,6 +286,15 @@ func TestMenuBarSummaryAndQuotes(t *testing.T) {
 	if !found || last.H <= 0 {
 		t.Fatalf("scroll did not reveal the end of favorites: %q", view.Texts())
 	}
+	edgeX, edgeY := list.Bounds.X+list.Bounds.W-4, last.Y+last.H/2
+	view.Move(edgeX, edgeY)
+	if view.Cursor() != ui.CursorPointer {
+		t.Fatalf("right edge of menu bar list intercepted by scrollbar: cursor=%v", view.Cursor())
+	}
+	view.ClickAt(edgeX, edgeY)
+	if a.favorites.detail == nil || a.favorites.detail.stock.Code != "600008" {
+		t.Fatalf("right-edge click did not open 测试股票 8: detail=%+v", a.favorites.detail)
+	}
 	assertText("总市值（港元）")
 }
 
@@ -657,6 +666,34 @@ func TestMenuBarFlyoutUsesNonPopoverPanel(t *testing.T) {
 		opts.Height != menuBarMaxHeight || opts.MaxHeight != menuBarMaxHeight ||
 		opts.Content == nil {
 		t.Fatalf("unexpected menu bar flyout options: %+v", opts)
+	}
+}
+
+func TestMenuBarWindowFlyoutOptionsAndFooter(t *testing.T) {
+	win := &mygo.Window{}
+	a := newMenuBarFixture(t)
+	a.window = win
+	anchor := mygo.Rectangle{X: 24, Y: 4, Width: 120, Height: 24}
+	opts := a.menuBarWindowFlyoutOptions(anchor)
+	if opts.Parent != win || opts.Tray != nil || opts.Anchor != anchor ||
+		opts.Placement != mygo.PlacementBottomStart || opts.Popover || !opts.Focusable ||
+		!opts.FitContent || !opts.Shadow || opts.CornerRadius != cardRadius || opts.Gap != spaceXS ||
+		opts.Width != menuBarWidth || opts.MinWidth != menuBarWidth || opts.MaxWidth != menuBarWidth ||
+		opts.Height != menuBarMaxHeight || opts.MaxHeight != menuBarMaxHeight || opts.Content == nil {
+		t.Fatalf("unexpected window flyout options: %+v", opts)
+	}
+
+	view := ui.NewTester(a.menuBarView, menuBarWidth, menuBarMaxHeight)
+	if _, ok := view.AccessByRole(ui.RoleButton, "打开主窗口"); !ok {
+		t.Fatal("tray-opened flyout should show 打开主窗口")
+	}
+	a.menuBar.panelFromWindow = true
+	view.Frame()
+	if _, ok := view.AccessByRole(ui.RoleButton, "打开主窗口"); ok {
+		t.Fatal("window-anchored flyout should hide redundant 打开主窗口 button")
+	}
+	if refresh, ok := view.AccessByRole(ui.RoleButton, "刷新"); !ok || refresh.Offscreen {
+		t.Fatalf("window-anchored flyout missing 刷新 action: %+v", refresh)
 	}
 }
 

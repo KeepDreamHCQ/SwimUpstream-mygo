@@ -45,7 +45,7 @@ func (a *app) menuBarView(c *ui.Context) {
 	ui.Column(c).Fill().Padding(spaceMD).Gap(spaceSM).Children(func() {
 		a.menuBarOverview(c, currencies)
 		if showHoldings || showFavorites {
-			ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Gap(spaceSM).Children(func() {
+			ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Gap(spaceSM).Scrollbars(false).Children(func() {
 				var holdings, watchlist ui.Element
 				if showHoldings {
 					var meta string
@@ -83,8 +83,10 @@ func (a *app) menuBarView(c *ui.Context) {
 		ui.Row(c).FillWidth().Gap(spaceSM).Justify(ui.End).Children(func() {
 			secondaryAction(c, "刷新").MinHeight(menuBarButtonHeight).Height(menuBarButtonHeight).Radius(menuBarButtonHeight / 2).
 				Disabled(p.refreshing || m.refreshing).OnClick(a.refreshFavoritesAndPortfolio)
-			primaryAction(c, "打开主窗口").MinHeight(menuBarButtonHeight).Height(menuBarButtonHeight).Radius(menuBarButtonHeight / 2).
-				OnClick(a.showMainWindow)
+			if !m.panelFromWindow {
+				primaryAction(c, "打开主窗口").MinHeight(menuBarButtonHeight).Height(menuBarButtonHeight).Radius(menuBarButtonHeight / 2).
+					OnClick(a.showMainWindow)
+			}
 		})
 	})
 }

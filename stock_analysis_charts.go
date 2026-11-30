@@ -16,10 +16,12 @@ const (
 )
 
 type seriesPoint struct {
-	Label     string
-	Primary   *float64
-	Secondary *float64
-	Detail    string
+	Label      string
+	Primary    *float64
+	Secondary  *float64
+	Detail     string
+	PopupTitle string
+	PopupRows  []chartPopupRow
 }
 
 type seriesPlotSpec struct {
@@ -76,12 +78,19 @@ func (a *app) seriesPlot(c *ui.Context, cursor *int, spec seriesPlotSpec) {
 	if plot.Shortcut(0, ui.KeyEscape) {
 		*cursor = -1
 	}
+	pb := plot.Bounds()
 	active := *cursor
-	if px, _, over := plot.PointerPosition(); over {
-		w := plot.Bounds().W - leftPad - right
-		if w > 0 {
-			ratio := min(1, max(0, (px-leftPad)/w))
-			active = min(last, max(0, int(math.Round(float64(ratio)*float64(last)))))
+	hovering := false
+	var pointerY float32
+	if !a.hasAnyBlockingModal() {
+		if px, py, over := plot.PointerPosition(); over {
+			w := pb.W - leftPad - right
+			if w > 0 {
+				ratio := min(1, max(0, (px-leftPad)/w))
+				active = min(last, max(0, int(math.Round(float64(ratio)*float64(last)))))
+				hovering = true
+				pointerY = pb.Y + py
+			}
 		}
 	}
 	idx := last
@@ -106,13 +115,7 @@ func (a *app) seriesPlot(c *ui.Context, cursor *int, spec seriesPlotSpec) {
 		}
 		n := len(spec.Points)
 		xAt := func(i int) float32 {
-			if n == 1 {
-				return box.X + box.W/2
-			}
-			if spec.PrimaryStyle != seriesLine || (spec.HasSecondary && spec.SecondaryStyle != seriesLine) {
-				return box.X + (float32(i)+0.5)/float32(n)*box.W
-			}
-			return box.X + float32(i)/float32(n-1)*box.W
+			return box.X + seriesXRatio(i, n, spec)*box.W
 		}
 		pLow, pHigh := math.Inf(1), math.Inf(-1)
 		for _, pt := range spec.Points {
@@ -229,6 +232,7 @@ func (a *app) seriesPlot(c *ui.Context, cursor *int, spec seriesPlotSpec) {
 			}
 		}
 
+		var ySec func(float64) float32
 		if spec.HasSecondary {
 			sLow, sHigh := math.Inf(1), math.Inf(-1)
 			for _, pt := range spec.Points {
@@ -247,7 +251,7 @@ func (a *app) seriesPlot(c *ui.Context, cursor *int, spec seriesPlotSpec) {
 					sLow -= sPad
 					sHigh += sPad
 				}
-				ySec := chartScale(box, sLow, sHigh)
+				ySec = chartScale(box, sLow, sHigh)
 				if spec.SecondaryFmt != nil {
 					for _, frac := range []float64{0, 0.5, 1} {
 						val := sHigh - (sHigh-sLow)*frac
@@ -300,9 +304,26 @@ func (a *app) seriesPlot(c *ui.Context, cursor *int, spec seriesPlotSpec) {
 
 		if active >= 0 && active < n {
 			x := xAt(active)
-			p.Line(x, box.Y, x, box.Y+box.H, 1, t.Focus.Alpha(0.8))
+			pt := spec.Points[active]
+			ringFill := ui.Hex("#F5F5F5")
+			drawChartDashedVLine(p, x, box.Y, box.Y+box.H, t.Focus.Alpha(0.75))
+			if spec.PrimaryStyle == seriesLine && pt.Primary != nil && !math.IsNaN(*pt.Primary) {
+				drawChartRingMarker(p, x, yPrimary(*pt.Primary), 3.3, spec.PrimaryColor, ringFill)
+			}
+			if spec.HasSecondary && spec.SecondaryStyle == seriesLine && ySec != nil && pt.Secondary != nil && !math.IsNaN(*pt.Secondary) {
+				drawChartRingMarker(p, x, ySec(*pt.Secondary), 3.1, spec.SecondaryColor, ringFill)
+			}
+			drawChartAxisPill(p, pt.Label, x, box.Y+box.H+2, r.X+2, r.X+r.W-2, chartPopupBackground(t), t.Border.Alpha(0.85), t.Text)
 		}
 	})
+	if !a.hasAnyBlockingModal() && (hovering || *cursor >= 0) && active >= 0 && active <= last && pb.W > leftPad+right && pb.H > 0 {
+		anchorX := pb.X + leftPad + seriesXRatio(active, len(spec.Points), spec)*(pb.W-leftPad-right)
+		anchorY := pb.Y + pb.H/2
+		if hovering {
+			anchorY = pointerY
+		}
+		chartHoverPopup(c, buildSeriesPopupSpec(spec, active, t.Text, anchorX, anchorY, pb))
+	}
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(spaceSM).Children(func() {
 		statusLabel(c, detail).FontFeatures("tnum").Wrap()
 		ui.Row(c).AlignItems(ui.Center).Gap(spaceMD).Children(func() {
@@ -318,6 +339,55 @@ func (a *app) seriesPlot(c *ui.Context, cursor *int, spec seriesPlotSpec) {
 			}
 		})
 	})
+}
+
+func seriesXRatio(i, n int, spec seriesPlotSpec) float32 {
+	if n <= 1 {
+		return 0.5
+	}
+	if spec.PrimaryStyle != seriesLine || (spec.HasSecondary && spec.SecondaryStyle != seriesLine) {
+		return (float32(i) + 0.5) / float32(n)
+	}
+	return float32(i) / float32(n-1)
+}
+
+func buildSeriesPopupSpec(spec seriesPlotSpec, active int, neutral ui.Color, anchorX, anchorY float32, plotRect ui.Rect) chartPopupSpec {
+	pt := spec.Points[active]
+	title := pt.PopupTitle
+	if title == "" {
+		title = pt.Label
+	}
+	rows := pt.PopupRows
+	if len(rows) == 0 {
+		if pt.Primary != nil && spec.PrimaryFmt != nil {
+			row := chartPopupRow{
+				label:     spec.PrimaryName,
+				value:     spec.PrimaryFmt(*pt.Primary),
+				boldValue: true,
+			}
+			if spec.PrimaryStyle == seriesBarSigned {
+				row.valueColor = signedChangeColor(*pt.Primary, neutral)
+			} else {
+				row.dotColor = spec.PrimaryColor
+			}
+			rows = append(rows, row)
+		}
+		if spec.HasSecondary && pt.Secondary != nil && spec.SecondaryFmt != nil {
+			rows = append(rows, chartPopupRow{
+				label:    spec.SecondaryName,
+				value:    spec.SecondaryFmt(*pt.Secondary),
+				dotColor: spec.SecondaryColor,
+			})
+		}
+	}
+	return chartPopupSpec{
+		key:      spec.Key + "-popup",
+		title:    title,
+		groups:   [][]chartPopupRow{rows},
+		anchorX:  anchorX,
+		anchorY:  anchorY,
+		plotRect: plotRect,
+	}
 }
 
 func compactAxisMoney(v float64) string {

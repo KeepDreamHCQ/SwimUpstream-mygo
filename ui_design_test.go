@@ -129,6 +129,72 @@ func TestPrimaryNavigationWithArrowKeys(t *testing.T) {
 	}
 }
 
+func TestNavigationAdaptsToTitleBarControls(t *testing.T) {
+	a := &app{ctx: t.Context()}
+	view := ui.NewTester(a.view, windowWidth, windowHeight)
+
+	// Windows hidden title bar puts 3x46pt caption buttons at top-right (32pt tall).
+	winBar := ui.TitleBar{Height: 32, Right: 138, Bottom: 32}
+	view.SetTitleBar(winBar)
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		view.SetSize(size[0], size[1])
+		settings, ok := view.AccessByRole(ui.RoleButton, "设置")
+		if !ok || settings.Offscreen {
+			t.Fatalf("settings missing at %dx%d: %+v", size[0], size[1], settings)
+		}
+		if settings.Bounds.Y < winBar.Bottom+spaceXS {
+			t.Fatalf("settings overlaps Windows caption bar at %dx%d: bounds=%+v bar=%+v", size[0], size[1], settings.Bounds, winBar)
+		}
+		if settings.Bounds.X+settings.Bounds.W > float32(size[0])-spaceXL+1 {
+			t.Fatalf("settings overflows right margin at %dx%d: %+v", size[0], size[1], settings.Bounds)
+		}
+		portfolio, ok := view.AccessByRole(ui.RoleTab, "持仓")
+		if !ok || portfolio.Offscreen {
+			t.Fatalf("portfolio tab missing at %dx%d: %+v", size[0], size[1], portfolio)
+		}
+		if portfolio.Bounds.Y < winBar.Bottom {
+			t.Fatalf("primary tabs overlap Windows caption bar at %dx%d: %+v", size[0], size[1], portfolio.Bounds)
+		}
+		if portfolio.Bounds.X+portfolio.Bounds.W >= settings.Bounds.X {
+			t.Fatalf("tabs collide with settings at %dx%d: tab=%+v settings=%+v", size[0], size[1], portfolio.Bounds, settings.Bounds)
+		}
+		search, ok := view.AccessByRole(ui.RoleButton, "搜索")
+		if !ok || search.Offscreen || search.Bounds.Y+search.Bounds.H > float32(size[1]) {
+			t.Fatalf("search action unusable with Windows title bar at %dx%d: %+v", size[0], size[1], search)
+		}
+	}
+	if err := view.Click("设置"); err != nil {
+		t.Fatalf("settings button not clickable under Windows title bar: %v", err)
+	}
+	if _, ok := view.AccessByRole(ui.RoleDialog, "设置"); !ok {
+		t.Fatal("clicking settings did not open settings dialog")
+	}
+	a.settings.open = false
+	view.Frame()
+
+	// macOS traffic lights sit on the left, so navigation keeps its compact top inset.
+	macBar := ui.TitleBar{Height: 52, Left: 78, Bottom: 30}
+	view.SetTitleBar(macBar)
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		view.SetSize(size[0], size[1])
+		marketTabNode, ok := view.AccessByRole(ui.RoleTab, "行情")
+		if !ok || marketTabNode.Offscreen || marketTabNode.Bounds.X <= macBar.Left {
+			t.Fatalf("tabs overlap macOS traffic lights at %dx%d: %+v", size[0], size[1], marketTabNode)
+		}
+		settings, ok := view.AccessByRole(ui.RoleButton, "设置")
+		if !ok || settings.Bounds.Y != float32(spaceLG+spaceXS) {
+			t.Fatalf("macOS settings Y = %v, want %d at %dx%d", settings.Bounds.Y, spaceLG+spaceXS, size[0], size[1])
+		}
+	}
+
+	// Full screen hides window controls, restoring the compact top inset.
+	view.SetTitleBar(ui.TitleBar{})
+	view.SetSize(windowWidth, windowHeight)
+	if settings, ok := view.AccessByRole(ui.RoleButton, "设置"); !ok || settings.Bounds.Y != float32(spaceLG+spaceXS) {
+		t.Fatalf("fullscreen settings Y = %v, want %d", settings.Bounds.Y, spaceLG+spaceXS)
+	}
+}
+
 func TestInitialMainWindowTabSelection(t *testing.T) {
 	stock := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
 	now := time.Now().In(market.Beijing)

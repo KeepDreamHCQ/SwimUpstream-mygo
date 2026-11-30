@@ -6,10 +6,12 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"swimupstream/internal/market"
 	"swimupstream/internal/portfolio"
 )
@@ -198,4 +200,80 @@ func horizontalOpaqueSpans(img image.Image) [][2]int {
 		spans = append(spans, [2]int{start, width})
 	}
 	return spans
+}
+
+func TestWindowsToolbarStatusEntryAtBothWindowSizes(t *testing.T) {
+	a := newMenuBarFixture(t)
+	bank := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+	hk := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+	now := time.Date(2026, 11, 25, 10, 0, 0, 0, market.Beijing)
+	if err := a.settings.saveFile(settingsFile{
+		FeeRate:   "0",
+		StatusBar: statusBarSettings{ShowPrices: true, Stocks: [2]market.Stock{bank, hk}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.loadMenuBarState()
+	if !a.menuBar.status.ShowPrices || a.menuBar.status.Stocks != [2]market.Stock{bank, hk} {
+		t.Fatalf("loadMenuBarState did not restore saved status bar settings: %+v", a.menuBar.status)
+	}
+
+	winBar := ui.TitleBar{Height: 32, Right: 138, Bottom: 32}
+	view := ui.NewTester(a.view, windowWidth, windowHeight)
+	view.SetTitleBar(winBar)
+
+	// Icon mode: shows compact overview pill inside the Windows custom title bar.
+	a.menuBar.status.ShowPrices = false
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		view.SetSize(size[0], size[1])
+		entry, ok := view.AccessByRole(ui.RoleButton, toolbarStatusLabel)
+		if !ok || entry.Offscreen {
+			t.Fatalf("icon-mode toolbar entry missing at %dx%d: %+v", size[0], size[1], entry)
+		}
+		if entry.Bounds.Y < 0 || entry.Bounds.Y+entry.Bounds.H > winBar.Bottom {
+			t.Fatalf("icon-mode entry outside Windows title bar at %dx%d: bounds=%+v bar=%+v", size[0], size[1], entry.Bounds, winBar)
+		}
+		if entry.Bounds.X+entry.Bounds.W > float32(size[0])-winBar.Right-spaceSM+1 {
+			t.Fatalf("icon-mode entry overlaps Windows caption buttons at %dx%d: %+v", size[0], size[1], entry.Bounds)
+		}
+		if !slices.Contains(view.Texts(), "概览") {
+			t.Fatalf("icon-mode entry missing label at %dx%d: %q", size[0], size[1], view.Texts())
+		}
+	}
+	if err := view.Click(toolbarStatusLabel); err != nil {
+		t.Fatalf("clicking toolbar status entry failed: %v", err)
+	}
+	if entry, ok := view.AccessByRole(ui.RoleButton, toolbarStatusLabel); !ok || !entry.Focused {
+		t.Fatalf("clicking toolbar status entry did not hit button inside DragWindow: %+v", entry)
+	}
+
+	// Price mode: shows 1-2 live colored price capsules cleanly inside the Windows title bar.
+	a.menuBar.status.ShowPrices = true
+	a.applyQuoteUpdates(map[string]listQuoteUpdate{
+		bank.Code: {quoteResult{quote: market.Quote{PreviousClose: 79_000, Last: market.MinuteQuote{Price: 79_900, At: now}}}, statusBarQuotes},
+		hk.Code:   {quoteResult{quote: market.Quote{Currency: "HKD", PreviousClose: 4_250_000, Last: market.MinuteQuote{Price: 4_201_250, At: now}}}, statusBarQuotes},
+	}, now, nil, false)
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		view.SetSize(size[0], size[1])
+		entry, ok := view.AccessByRole(ui.RoleButton, toolbarStatusLabel)
+		if !ok || entry.Offscreen {
+			t.Fatalf("price-mode toolbar entry missing at %dx%d: %+v", size[0], size[1], entry)
+		}
+		if entry.Bounds.Y < 0 || entry.Bounds.Y+entry.Bounds.H > winBar.Bottom {
+			t.Fatalf("price-mode entry outside Windows title bar at %dx%d: bounds=%+v bar=%+v", size[0], size[1], entry.Bounds, winBar)
+		}
+		if entry.Bounds.X+entry.Bounds.W > float32(size[0])-winBar.Right-spaceSM+1 {
+			t.Fatalf("price-mode entry overlaps Windows caption buttons at %dx%d: %+v", size[0], size[1], entry.Bounds)
+		}
+		if !view.HasText("7.99") || !view.HasText("420.125") || slices.Contains(view.Texts(), "概览") {
+			t.Fatalf("price-mode entry texts unexpected at %dx%d: %q", size[0], size[1], view.Texts())
+		}
+	}
+
+	// macOS keeps its native menu bar item without duplicating an in-window toolbar entry.
+	view.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 30})
+	view.SetSize(windowWidth, windowHeight)
+	if _, ok := view.AccessByRole(ui.RoleButton, toolbarStatusLabel); ok {
+		t.Fatal("macOS title bar should not render duplicate Windows toolbar status entry")
+	}
 }

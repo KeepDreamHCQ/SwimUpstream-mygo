@@ -2,6 +2,7 @@ package main
 
 import (
 	"image/color"
+	"runtime"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -47,6 +48,7 @@ var (
 	chartMAColors          = [...]ui.Color{ui.Hex("#FFB45C"), ui.Hex("#C8A4FF"), ui.Hex("#72A9FF"), ui.Hex("#D5DFF5")}
 	chartPriceLine         = ui.Hex("#A9C7F2")
 	chartBandColor         = ui.Hex("#88D8D1")
+	chartIndexLine         = ui.Hex("#F29BC0")
 )
 
 func (a *app) screenTheme() screenTheme {
@@ -73,38 +75,71 @@ func makeScreenTheme(top, base, surface, table, focus string) screenTheme {
 	return screenTheme{controls: t, top: ui.Hex(top), table: ui.Hex(table)}
 }
 
+const toolbarStatusLabel = "行情概览"
+
+func windowTitleBarHeight(bar ui.TitleBar) float32 {
+	if bar.Right > 0 {
+		return max(float32(28), max(bar.Bottom, bar.Height))
+	}
+	return 0
+}
+
 func (a *app) navigation(c *ui.Context) {
 	t := c.Theme()
-	ui.Row(c).FillWidth().Height(44).Justify(ui.Center).AlignItems(ui.Center).DragWindow().Children(func() {
-		labels := [...]string{"行情", "自选", "持仓"}
-		tabs := ui.TabsBase(c, &a.tab, len(labels))
-		tabs.List.Label("主导航").Padding(spaceXS).AlignItems(ui.Center).
-			Background(t.Surface).Radius(22).Border(1, t.Border).Children(func() {
-			for i, label := range labels {
-				tab := tabs.Tab(i).Size(74, controlHeight).Radius(pillRadius).
-					AlignItems(ui.Center).Justify(ui.Center).Label(label)
-				color := t.TextMuted
-				if i == a.tab {
-					tab.Background(t.Accent)
-					color = t.AccentText
-				} else if tab.Hovered() {
-					tab.Background(t.SurfaceHover)
-					color = t.Text
+	bar := c.TitleBar()
+	titleBarH := windowTitleBarHeight(bar)
+	ui.Column(c).FillWidth().Shrink(0).DragWindow().Children(func() {
+		if titleBarH > 0 {
+			ui.Row(c).FillWidth().Height(titleBarH).Padding(0, bar.Right+spaceSM, 0, spaceXL).
+				AlignItems(ui.Center).Clip().DragWindow().Children(func() {
+				a.toolbarStatusEntry(c)
+			})
+		}
+		topPad := float32(spaceLG)
+		if titleBarH > 0 {
+			topPad = spaceXS
+		}
+		ui.Column(c).FillWidth().Shrink(0).Padding(topPad, spaceXL, 0, spaceXL).DragWindow().Children(func() {
+			ui.Row(c).FillWidth().Height(44).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+				if titleBarH == 0 && bar.Left == 0 && runtime.GOOS == "windows" {
+					w, _ := c.Size()
+					maxW := max(float32(72), (w-2*spaceXL-248)/2)
+					ui.Row(c).Absolute().Top(spaceXS).Left(0).Height(controlHeight).MaxWidth(maxW).
+						AlignItems(ui.Center).Clip().Children(func() {
+						a.toolbarStatusEntry(c)
+					})
 				}
-				tab.Children(func() { ui.Text(c, label).FontWeight(600).TextColor(color) })
-			}
+				labels := [...]string{"行情", "自选", "持仓"}
+				tabs := ui.TabsBase(c, &a.tab, len(labels))
+				tabs.List.Label("主导航").Padding(spaceXS).AlignItems(ui.Center).
+					Background(t.Surface).Radius(22).Border(1, t.Border).Children(func() {
+					for i, label := range labels {
+						tab := tabs.Tab(i).Size(74, controlHeight).Radius(pillRadius).
+							AlignItems(ui.Center).Justify(ui.Center).Label(label)
+						color := t.TextMuted
+						if i == a.tab {
+							tab.Background(t.Accent)
+							color = t.AccentText
+						} else if tab.Hovered() {
+							tab.Background(t.SurfaceHover)
+							color = t.Text
+						}
+						tab.Children(func() { ui.Text(c, label).FontWeight(600).TextColor(color) })
+					}
+				})
+				if tabs.List.Changed() {
+					switch a.tab {
+					case favoritesTab:
+						a.openFavorites()
+					case portfolioTab:
+						a.openPortfolio()
+					}
+				}
+				if secondaryAction(c, "设置").Absolute().Top(spaceXS).Right(0).Clicked() {
+					a.openSettings()
+				}
+			})
 		})
-		if tabs.List.Changed() {
-			switch a.tab {
-			case favoritesTab:
-				a.openFavorites()
-			case portfolioTab:
-				a.openPortfolio()
-			}
-		}
-		if secondaryAction(c, "设置").Absolute().Top(spaceXS).Right(0).Clicked() {
-			a.openSettings()
-		}
 	})
 }
 
@@ -201,4 +236,264 @@ func rangePositionBar(c *ui.Context, companyRatio, avgRatio float32) {
 		avgX := r.X + r.W*avgRatio
 		p.Fill(ui.Rect{X: max(r.X, min(r.X+r.W-2, avgX-1)), Y: r.Y, W: 2, H: r.H}, t.TextMuted, 1)
 	})
+}
+
+const (
+	chartPopupSingleW  float32 = 208
+	chartPopupTwoColW  float32 = 368
+	chartPopupGapX     float32 = 18
+	chartPopupMargin   float32 = 8
+	chartPopupPadV     float32 = 7
+	chartPopupPadH     float32 = 10
+	chartPopupHeaderH  float32 = 18
+	chartPopupRowH     float32 = 16
+	chartPopupRowGap   float32 = 1
+	chartPopupDividerH float32 = 5
+)
+
+type chartPopupRow struct {
+	label      string
+	value      string
+	valueColor ui.Color
+	dotColor   ui.Color
+	boldValue  bool
+}
+
+type chartPopupSpec struct {
+	key      string
+	title    string
+	subtitle string
+	groups   [][]chartPopupRow
+	anchorX  float32
+	anchorY  float32
+	plotRect ui.Rect
+}
+
+type chartPopupLayout struct {
+	x, y       float32
+	w, h       float32
+	twoColumns bool
+	splitIndex int
+}
+
+func chartPopupBackground(t *ui.Theme) ui.Color {
+	return t.Background.Mix(ui.Hex("#0B0D14"), 0.42).Alpha(0.93)
+}
+
+func compactPopupGroups(groups [][]chartPopupRow) [][]chartPopupRow {
+	out := make([][]chartPopupRow, 0, len(groups))
+	for _, g := range groups {
+		if len(g) > 0 {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+func popupGroupsHeight(groups [][]chartPopupRow) float32 {
+	if len(groups) == 0 {
+		return 0
+	}
+	items := 0
+	var h float32
+	for i, g := range groups {
+		if i > 0 {
+			h += chartPopupDividerH
+			items++
+		}
+		h += float32(len(g)) * chartPopupRowH
+		items += len(g)
+	}
+	if items > 1 {
+		h += float32(items-1) * chartPopupRowGap
+	}
+	return h
+}
+
+func splitPopupGroups(groups [][]chartPopupRow) (split int, colH float32) {
+	bestSplit := 1
+	bestH := float32(1e9)
+	for i := 1; i < len(groups); i++ {
+		h := max(popupGroupsHeight(groups[:i]), popupGroupsHeight(groups[i:]))
+		if h < bestH {
+			bestH = h
+			bestSplit = i
+		}
+	}
+	return bestSplit, bestH
+}
+
+func placeChartPopup(spec chartPopupSpec, winW, winH float32) chartPopupLayout {
+	groups := compactPopupGroups(spec.groups)
+	headerH := float32(0)
+	if spec.title != "" || spec.subtitle != "" {
+		headerH = chartPopupHeaderH + spaceXS
+	}
+	singleH := chartPopupPadV*2 + headerH + popupGroupsHeight(groups) + 6
+	layout := chartPopupLayout{w: chartPopupSingleW, h: singleH}
+
+	maxAvailH := max(float32(120), winH-chartPopupMargin*2)
+	if len(groups) >= 2 && singleH > maxAvailH && winW >= chartPopupTwoColW+chartPopupMargin*2 {
+		split, colH := splitPopupGroups(groups)
+		twoH := chartPopupPadV*2 + headerH + colH + 6
+		if twoH < singleH {
+			layout.twoColumns = true
+			layout.splitIndex = split
+			layout.w = chartPopupTwoColW
+			layout.h = twoH
+		}
+	}
+
+	// Prefer placing to the right of the crosshair; flip left when approaching right edge.
+	rightLimit := min(winW-chartPopupMargin, spec.plotRect.X+spec.plotRect.W-4)
+	leftLimit := max(chartPopupMargin, spec.plotRect.X+4)
+	rightX := spec.anchorX + chartPopupGapX
+	leftX := spec.anchorX - layout.w - chartPopupGapX
+	switch {
+	case rightX+layout.w <= rightLimit:
+		layout.x = rightX
+	case leftX >= leftLimit:
+		layout.x = leftX
+	case winW-spec.anchorX >= spec.anchorX:
+		layout.x = rightX
+	default:
+		layout.x = leftX
+	}
+	layout.x = max(chartPopupMargin, min(max(chartPopupMargin, winW-layout.w-chartPopupMargin), layout.x))
+
+	// Follow pointer Y for compact popups; for taller popups align bottom above X-axis so axis pills and controls stay unobstructed.
+	if layout.h <= spec.plotRect.H-8 {
+		minY := spec.plotRect.Y + 4
+		maxY := max(minY, spec.plotRect.Y+spec.plotRect.H-layout.h-4)
+		layout.y = max(minY, min(maxY, spec.anchorY-layout.h/2))
+	} else {
+		aboveAxis := spec.plotRect.Y + spec.plotRect.H - chartFooter - layout.h - 2
+		layout.y = aboveAxis
+	}
+	layout.y = max(chartPopupMargin, min(max(chartPopupMargin, winH-layout.h-chartPopupMargin), layout.y))
+	return layout
+}
+
+func chartHoverPopup(c *ui.Context, spec chartPopupSpec) {
+	groups := compactPopupGroups(spec.groups)
+	if len(groups) == 0 || spec.plotRect.W <= 0 || spec.plotRect.H <= 0 {
+		return
+	}
+	winW, winH := c.Size()
+	if winW <= 0 || winH <= 0 {
+		return
+	}
+	spec.groups = groups
+	layout := placeChartPopup(spec, winW, winH)
+	t := c.Theme()
+	bg := chartPopupBackground(t)
+	dividerColor := t.Text.Alpha(0.14)
+
+	renderGroups := func(gs [][]chartPopupRow) {
+		for gi, group := range gs {
+			if gi > 0 {
+				ui.Box(c).FillWidth().Height(1).Margin(2, 0).Background(dividerColor)
+			}
+			for _, row := range group {
+				valColor := row.valueColor
+				if valColor.A == 0 {
+					valColor = t.Text
+				}
+				dot := row.dotColor
+				ui.Row(c).FillWidth().MinHeight(chartPopupRowH).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(spaceSM).Children(func() {
+					ui.Row(c).AlignItems(ui.Center).Gap(5).Shrink(0).Children(func() {
+						if dot.A > 0 {
+							ui.Box(c).Size(6, 6).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+								p.Fill(r, dot, 3)
+							})
+						}
+						ui.Text(c, row.label).FontSize(metaSize).TextColor(t.TextMuted).SingleLine()
+					})
+					val := ui.Text(c, row.value).FontSize(metaSize).FontFeatures("tnum").TextColor(valColor).SingleLine().Ellipsis("…")
+					if row.boldValue {
+						val.FontWeight(600)
+					}
+				})
+			}
+		}
+	}
+
+	ui.Overlay(c, func() {
+		key := spec.key
+		if layout.twoColumns {
+			key += "-2c"
+		}
+		card := ui.Column(c).Key(key).Absolute().Width(layout.w).
+			Padding(chartPopupPadV, chartPopupPadH).Gap(spaceXS).
+			Radius(cardRadius).Background(bg).Border(1, t.Border.Alpha(0.85)).
+			Shadow(0, 6, 18, 0, ui.RGBA(0, 0, 0, 0.36)).IgnoreInput(true)
+
+		// Refine vertical clamp using measured height when user font scaling expands rows.
+		y := layout.y
+		if b := card.Bounds(); b.H > layout.h && b.H <= layout.h*1.6 {
+			y = max(chartPopupMargin, min(max(chartPopupMargin, winH-b.H-chartPopupMargin), y))
+		}
+		card.Left(layout.x).Top(y).Children(func() {
+			if spec.title != "" || spec.subtitle != "" {
+				ui.Row(c).FillWidth().MinHeight(chartPopupHeaderH).AlignItems(ui.Center).Gap(spaceXS + 2).Children(func() {
+					if spec.title != "" {
+						ui.Text(c, spec.title).FontSize(metaSize).Bold().FontFeatures("tnum").TextColor(t.Text).SingleLine().Ellipsis("…")
+					}
+					if spec.subtitle != "" {
+						ui.Text(c, spec.subtitle).FontSize(metaSize).TextColor(t.TextMuted).SingleLine()
+					}
+				})
+			}
+			if layout.twoColumns {
+				ui.Row(c).FillWidth().AlignItems(ui.Stretch).Gap(spaceMD).Children(func() {
+					ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(chartPopupRowGap).Children(func() {
+						renderGroups(groups[:layout.splitIndex])
+					})
+					ui.Box(c).Width(1).FillHeight().Background(dividerColor)
+					ui.Column(c).Grow(1).Basis(0).MinWidth(0).Gap(chartPopupRowGap).Children(func() {
+						renderGroups(groups[layout.splitIndex:])
+					})
+				})
+			} else {
+				ui.Column(c).FillWidth().Gap(chartPopupRowGap).Children(func() {
+					renderGroups(groups)
+				})
+			}
+		})
+	})
+}
+
+func drawChartDashedVLine(p *ui.Painter, x, y0, y1 float32, color ui.Color) {
+	for y := y0; y < y1; y += 7 {
+		p.Line(x, y, x, min(y+4, y1), 1, color)
+	}
+}
+
+func drawChartDashedHLine(p *ui.Painter, x0, x1, y float32, color ui.Color) {
+	for x := x0; x < x1; x += 7 {
+		p.Line(x, y, min(x+4, x1), y, 1, color)
+	}
+}
+
+func drawChartRingMarker(p *ui.Painter, x, y, radius float32, strokeColor, fillColor ui.Color) {
+	rect := ui.Rect{X: x - radius, Y: y - radius, W: radius * 2, H: radius * 2}
+	p.Fill(rect, fillColor, radius)
+	p.Stroke(rect, strokeColor, radius, 1.8)
+}
+
+func drawChartAxisPill(p *ui.Painter, text string, centerX, y, minX, maxX float32, bg, border, fg ui.Color) {
+	if text == "" {
+		return
+	}
+	tw, th := p.MeasureText(0, ui.Span{Text: text, Size: 10})
+	if th <= 0 {
+		th = 12
+	}
+	padX, padY := float32(6), float32(2)
+	w, h := tw+padX*2, th+padY*2
+	x := max(minX, min(max(minX, maxX-w), centerX-w/2))
+	pill := ui.Rect{X: x, Y: y, W: w, H: h}
+	p.Fill(pill, bg, 4)
+	p.Stroke(pill, border, 4, 1)
+	p.Text(x+padX, y+padY, text, 10, fg)
 }

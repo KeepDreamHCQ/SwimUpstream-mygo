@@ -72,6 +72,7 @@ type cachedStockFile struct {
 	Plate      *cachedEntry[market.PlateAnalysis]             `json:"plate,omitempty"`
 	Flows      *cachedEntry[[]market.Flow]                    `json:"flows,omitempty"`
 	Fund       *cachedEntry[market.FundAnalysis]              `json:"fund,omitempty"`
+	DailyFlow  *cachedEntry[[]market.FundDailyPoint]          `json:"daily_flow,omitempty"`
 	Billboard  map[string]cachedEntry[market.Billboard]       `json:"billboard,omitempty"`
 	BillDates  *cachedEntry[[]market.BillboardHistoryDate]    `json:"bill_dates,omitempty"`
 	StockBill  map[string]cachedEntry[market.StockBillboard]  `json:"stock_bill,omitempty"`
@@ -83,10 +84,12 @@ type cachedStockFile struct {
 }
 
 type cachedSharedFile struct {
-	Popular      *cachedEntry[[]market.PopularStock]                 `json:"popular,omitempty"`
-	Calendar     map[int]cachedEntry[[]string]                       `json:"calendar,omitempty"`
-	THSTradeDays *cachedEntry[[]string]                              `json:"ths_trade_days,omitempty"`
-	LimitPools   map[string]cachedEntry[[]market.LimitUpPoolEntry]   `json:"limit_pools,omitempty"`
+	Popular       *cachedEntry[[]market.PopularStock]               `json:"popular,omitempty"`
+	Calendar      map[int]cachedEntry[[]string]                     `json:"calendar,omitempty"`
+	THSTradeDays  *cachedEntry[[]string]                            `json:"ths_trade_days,omitempty"`
+	LimitPools    map[string]cachedEntry[[]market.LimitUpPoolEntry] `json:"limit_pools,omitempty"`
+	IndexIntraday *cachedEntry[cachedIntraday]                      `json:"index_intraday,omitempty"`
+	IndexSeries   map[string]cachedEntry[[]market.Bar]              `json:"index_series,omitempty"`
 }
 
 type stockDetailCache struct {
@@ -130,6 +133,27 @@ func (a *app) openDetailCacheAt(dir string) {
 	for date, entry := range shared.LimitPools {
 		if entry.At.IsZero() || len(date) != len(time.DateOnly) {
 			delete(shared.LimitPools, date)
+		}
+	}
+	if shared.IndexIntraday != nil {
+		minutes := slices.DeleteFunc(shared.IndexIntraday.Value.Minutes, func(m market.MinuteQuote) bool {
+			return m.At.IsZero() || m.Price <= 0 || m.Average < 0
+		})
+		if shared.IndexIntraday.At.IsZero() || len(minutes) == 0 {
+			shared.IndexIntraday = nil
+		} else {
+			shared.IndexIntraday.Value.Minutes = minutes
+		}
+	}
+	for key, series := range shared.IndexSeries {
+		bars := slices.DeleteFunc(series.Value, func(b market.Bar) bool {
+			return b.At.IsZero() || !validFiniteBar(b)
+		})
+		if series.At.IsZero() || len(bars) == 0 {
+			delete(shared.IndexSeries, key)
+		} else {
+			series.Value = bars
+			shared.IndexSeries[key] = series
 		}
 	}
 	a.detailCache.shared = shared
@@ -348,6 +372,15 @@ func (c *stockDetailCache) saveFund(code string, fund market.FundAnalysis, at ti
 	})
 }
 
+func (c *stockDetailCache) saveDailyFlow(code string, rows []market.FundDailyPoint, at time.Time) {
+	if len(rows) == 0 {
+		return
+	}
+	c.updateStock(code, func(file *cachedStockFile) {
+		file.DailyFlow = &cachedEntry[[]market.FundDailyPoint]{At: at, Value: slices.Clone(rows)}
+	})
+}
+
 func (c *stockDetailCache) saveBillDates(code string, dates []market.BillboardHistoryDate, at time.Time) {
 	c.updateStock(code, func(file *cachedStockFile) {
 		file.BillDates = &cachedEntry[[]market.BillboardHistoryDate]{At: at, Value: dates}
@@ -442,6 +475,55 @@ func (c *stockDetailCache) saveTHSTradeDays(days []string, at time.Time) {
 		return
 	}
 	c.shared.THSTradeDays = &cachedEntry[[]string]{At: at, Value: slices.Clone(days)}
+	c.saveShared()
+}
+
+func (c *stockDetailCache) indexIntraday() (cachedEntry[cachedIntraday], bool) {
+	if c.shared.IndexIntraday == nil || len(c.shared.IndexIntraday.Value.Minutes) == 0 {
+		return cachedEntry[cachedIntraday]{}, false
+	}
+	return cachedEntry[cachedIntraday]{
+		At: c.shared.IndexIntraday.At,
+		Value: cachedIntraday{
+			PreviousClose: c.shared.IndexIntraday.Value.PreviousClose,
+			Minutes:       slices.Clone(c.shared.IndexIntraday.Value.Minutes),
+		},
+	}, true
+}
+
+func (c *stockDetailCache) saveIndexIntraday(value cachedIntraday, at time.Time) {
+	if len(value.Minutes) == 0 {
+		return
+	}
+	c.shared.IndexIntraday = &cachedEntry[cachedIntraday]{
+		At: at,
+		Value: cachedIntraday{
+			PreviousClose: value.PreviousClose,
+			Minutes:       slices.Clone(value.Minutes),
+		},
+	}
+	c.saveShared()
+}
+
+func (c *stockDetailCache) indexSeries(period market.Period) (cachedEntry[[]market.Bar], bool) {
+	entry, ok := c.shared.IndexSeries[seriesKey(period, market.Unadjusted)]
+	if !ok || len(entry.Value) == 0 {
+		return cachedEntry[[]market.Bar]{}, false
+	}
+	return cachedEntry[[]market.Bar]{At: entry.At, Value: slices.Clone(entry.Value)}, true
+}
+
+func (c *stockDetailCache) saveIndexSeries(period market.Period, bars []market.Bar, at time.Time) {
+	if len(bars) == 0 {
+		return
+	}
+	if c.shared.IndexSeries == nil {
+		c.shared.IndexSeries = make(map[string]cachedEntry[[]market.Bar])
+	}
+	c.shared.IndexSeries[seriesKey(period, market.Unadjusted)] = cachedEntry[[]market.Bar]{
+		At:    at,
+		Value: slices.Clone(bars),
+	}
 	c.saveShared()
 }
 
@@ -548,6 +630,16 @@ func sanitizeCachedStock(code string, file *cachedStockFile) {
 	}
 	if file.Fund != nil && file.Fund.At.IsZero() {
 		file.Fund = nil
+	}
+	if file.DailyFlow != nil {
+		rows := slices.DeleteFunc(file.DailyFlow.Value, func(pt market.FundDailyPoint) bool {
+			return len(pt.Date) != len(time.DateOnly) || math.IsNaN(pt.MainNetIn) || math.IsInf(pt.MainNetIn, 0)
+		})
+		if file.DailyFlow.At.IsZero() || len(rows) == 0 {
+			file.DailyFlow = nil
+		} else {
+			file.DailyFlow.Value = rows
+		}
 	}
 	if file.BillDates != nil && file.BillDates.At.IsZero() {
 		file.BillDates = nil
@@ -803,6 +895,9 @@ func (a *app) hydrateStockDetail(d *stockDetail) {
 		d.fund.value, d.fund.at = file.Fund.Value, file.Fund.At
 	} else if file.Flows != nil && d.fund.at.IsZero() && len(file.Flows.Value) > 0 {
 		d.fund.value, d.fund.at = market.FundAnalysis{LegacyFlows: slices.Clone(file.Flows.Value)}, file.Flows.At
+	}
+	if file.DailyFlow != nil && file.DailyFlow.At.After(d.dailyFlow.at) {
+		d.dailyFlow.value, d.dailyFlow.at = slices.Clone(file.DailyFlow.Value), file.DailyFlow.At
 	}
 	for date, entry := range file.Billboard {
 		if existing := d.billboard[date]; existing == nil || entry.At.After(existing.at) {

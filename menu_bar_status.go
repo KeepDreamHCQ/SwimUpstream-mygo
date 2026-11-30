@@ -10,10 +10,12 @@ import (
 	"log"
 	"math"
 	"math/big"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/gofont/gobold"
 	"golang.org/x/image/font/opentype"
@@ -123,30 +125,109 @@ func (m *menuBar) updateStatusItem() {
 		return
 	}
 	badges, tip := m.statusContent()
-	next := statusBarRender{pricesMode: badges[0].price != "", badges: badges}
-	if next.pricesMode && (badges[0].dir == 0 || badges[1].price != "" && badges[1].dir == 0) {
-		next.dark = m.tray.Dark()
-	}
-	if next != m.statusRender {
-		icon, template := menuBarIcon, true
-		if next.pricesMode {
-			var err error
-			icon, err = statusBarPriceIcon(badges, next.dark)
-			if err != nil {
-				log.Printf("无法生成状态栏价格图标 · %v", err)
+	// Windows notification area only supports square icons, so keep the template icon there and update its tooltip.
+	if runtime.GOOS == "darwin" {
+		next := statusBarRender{pricesMode: badges[0].price != "", badges: badges}
+		if next.pricesMode && (badges[0].dir == 0 || badges[1].price != "" && badges[1].dir == 0) {
+			next.dark = m.tray.Dark()
+		}
+		if next != m.statusRender {
+			icon, template := menuBarIcon, true
+			if next.pricesMode {
+				var err error
+				icon, err = statusBarPriceIcon(badges, next.dark)
+				if err != nil {
+					log.Printf("无法生成状态栏价格图标 · %v", err)
+					return
+				}
+				template = false
+			}
+			if err := m.tray.SetIcon(icon, template); err != nil {
+				log.Printf("无法更新状态栏价格 · %v", err)
 				return
 			}
-			template = false
+			m.statusRender = next
 		}
-		if err := m.tray.SetIcon(icon, template); err != nil {
-			log.Printf("无法更新状态栏价格 · %v", err)
-			return
-		}
-		m.statusRender = next
 	}
 	if tip != m.statusTip {
 		m.tray.SetToolTip(tip)
 		m.statusTip = tip
+	}
+}
+
+var toolbarMenuBarBitmap = sync.OnceValue(func() *ui.Bitmap {
+	src, err := png.Decode(bytes.NewReader(menuBarIcon))
+	if err != nil {
+		return nil
+	}
+	r := src.Bounds()
+	dst := image.NewNRGBA(image.Rect(0, 0, r.Dx(), r.Dy()))
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for x := r.Min.X; x < r.Max.X; x++ {
+			_, _, _, a := src.At(x, y).RGBA()
+			dst.SetNRGBA(x-r.Min.X, y-r.Min.Y, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: uint8(a >> 8)})
+		}
+	}
+	return ui.NewBitmap(dst)
+})
+
+func (a *app) toolbarStatusEntry(c *ui.Context) {
+	t := c.Theme()
+	badges, tip := a.menuBar.statusContent()
+	pricesMode := badges[0].price != ""
+	btn := ui.Row(c.Key("toolbar-status")).Role(ui.RoleButton).Label(toolbarStatusLabel).Tooltip(tip).
+		Focusable().FocusRing(true).Cursor(ui.CursorPointer).AlignItems(ui.Center).Shrink(0)
+	pressed, hovered := btn.Pressed(), btn.Hovered()
+	if !pricesMode {
+		bg := t.Surface
+		if pressed {
+			bg = t.SurfacePressed
+		} else if hovered {
+			bg = t.SurfaceHover
+		}
+		btn.Height(24).Padding(0, spaceSM).Gap(spaceXS).Radius(12).Background(bg).Border(1, t.Border).Children(func() {
+			if icon := toolbarMenuBarBitmap(); icon != nil {
+				ui.Box(c).Size(14, 14).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+					p.ImageRegion(icon, ui.Rect{}, r, ui.ImageOptions{Tint: t.Text})
+				})
+			}
+			ui.Text(c, "概览").FontSize(metaSize).FontWeight(600).SingleLine().TextColor(t.Text)
+		})
+	} else {
+		if pressed {
+			btn.Background(t.SurfacePressed)
+		} else if hovered {
+			btn.Background(t.SurfaceHover)
+		}
+		white := ui.RGB(0xFF, 0xFF, 0xFF)
+		btn.Height(24).Padding(2, 3).Gap(6).Radius(8).Children(func() {
+			for _, badge := range badges {
+				if badge.price == "" {
+					continue
+				}
+				fill := statusBarFill(badge.dir, true)
+				ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).
+					Background(ui.RGB(fill.R, fill.G, fill.B)).Children(func() {
+					if badge.dir != 0 {
+						dir := badge.dir
+						ui.Box(c).Size(7, 5).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+							var path ui.Path
+							if dir > 0 {
+								path.MoveTo(r.X+r.W/2, r.Y).LineTo(r.X+r.W, r.Y+r.H).LineTo(r.X, r.Y+r.H).Close()
+							} else {
+								path.MoveTo(r.X, r.Y).LineTo(r.X+r.W, r.Y).LineTo(r.X+r.W/2, r.Y+r.H).Close()
+							}
+							p.FillPath(&path, white)
+						})
+					}
+					ui.Text(c, badge.price).FontSize(metaSize).Bold().SingleLine().
+						FontFeatures("tnum").TextColor(white)
+				})
+			}
+		})
+	}
+	if btn.Clicked() {
+		a.toggleWindowMenuBar(btn.Bounds())
 	}
 }
 

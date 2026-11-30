@@ -30,6 +30,7 @@ type menuBarPreferences struct {
 type menuBar struct {
 	tray            *mygo.Tray
 	panel           *mygo.Window
+	panelFromWindow bool
 	preferences     menuBarPreferences
 	preferenceError error
 	status          statusBarSettings
@@ -84,10 +85,34 @@ func (a *app) saveMenuBarPreferences() error {
 	return localfile.Write(path, append(data, '\n'))
 }
 
-func (a *app) installMenuBar() {
-	if runtime.GOOS != "darwin" {
+func (a *app) loadMenuBarState() {
+	if err := a.loadMenuBarPreferences(); err != nil {
+		a.menuBar.preferenceError = fmt.Errorf("无法读取列表展开状态 · %w", err)
+	}
+	file, err := a.settings.readFile()
+	if err == nil {
+		err = file.StatusBar.validate()
+	}
+	if err != nil {
+		log.Printf("无法读取状态栏设置 · %v", err)
 		return
 	}
+	a.menuBar.status = file.StatusBar
+}
+
+func (a *app) trayContextMenu() *mygo.Menu {
+	return mygo.NewMenu([]*mygo.MenuItem{
+		{Label: "打开主窗口", Click: func(*mygo.MenuItem, *mygo.Window) { a.showMainWindow() }},
+		mygo.Separator(),
+		{Label: "退出", Role: mygo.RoleQuit},
+	})
+}
+
+func (a *app) installMenuBar() {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		return
+	}
+	a.loadMenuBarState()
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID: "swimupstream-overview", Icon: menuBarIcon, IconIsTemplate: true, ToolTip: menuBarToolTip,
 	})
@@ -95,22 +120,21 @@ func (a *app) installMenuBar() {
 		log.Printf("无法创建菜单栏图标 · %v", err)
 		return
 	}
-	if err := a.loadMenuBarPreferences(); err != nil {
-		a.menuBar.preferenceError = fmt.Errorf("无法读取列表展开状态 · %w", err)
-	}
 	m := &a.menuBar
 	m.tray, m.statusTip = tray, menuBarToolTip
-	file, err := a.settings.readFile()
-	if err == nil {
-		err = file.StatusBar.validate()
-	}
-	if err != nil {
-		log.Printf("无法读取状态栏设置 · %v", err)
-	} else {
-		m.status = file.StatusBar
-		m.updateStatusItem()
-	}
+	m.updateStatusItem()
 	tray.OnClick(func() { a.toggleMenuBar(tray) })
+	if runtime.GOOS == "windows" {
+		trayMenu := a.trayContextMenu()
+		tray.OnRightClick(func() {
+			if panel := m.panel; panel != nil {
+				panel.Close()
+			}
+			tray.SetMenu(trayMenu)
+			defer tray.SetMenu(nil)
+			tray.PopUpMenu()
+		})
+	}
 	tray.OnAppearanceChange(func() { m.updateStatusItem() })
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		tray.Destroy()
@@ -123,6 +147,9 @@ func (a *app) installMenuBar() {
 	a.window.OnClose(func(event *mygo.CloseEvent) {
 		if !quitting {
 			event.PreventDefault()
+			if panel := m.panel; panel != nil {
+				panel.Close()
+			}
 			a.window.Hide()
 		}
 	})
@@ -244,18 +271,38 @@ func (a *app) menuBarFlyoutOptions(tray *mygo.Tray) mygo.FlyoutOptions {
 	}
 }
 
+func (a *app) menuBarWindowFlyoutOptions(anchor mygo.Rectangle) mygo.FlyoutOptions {
+	opts := a.menuBarFlyoutOptions(nil)
+	opts.Parent, opts.Anchor, opts.Placement = a.window, anchor, mygo.PlacementBottomStart
+	return opts
+}
+
 func (a *app) toggleMenuBar(tray *mygo.Tray) {
+	a.toggleMenuBarPanel(a.menuBarFlyoutOptions(tray), false)
+}
+
+func (a *app) toggleWindowMenuBar(anchor ui.Rect) {
+	if a.window == nil {
+		return
+	}
+	rect := mygo.Rectangle{X: int(anchor.X), Y: int(anchor.Y), Width: int(anchor.W), Height: int(anchor.H)}
+	a.toggleMenuBarPanel(a.menuBarWindowFlyoutOptions(rect), true)
+}
+
+func (a *app) toggleMenuBarPanel(opts mygo.FlyoutOptions, fromWindow bool) {
 	m := &a.menuBar
 	if panel := m.panel; panel != nil {
 		panel.Close()
 		return
 	}
 	a.refreshFavoritesAndPortfolio()
-	panel := mygo.NewFlyout(a.menuBarFlyoutOptions(tray))
+	m.panelFromWindow = fromWindow
+	panel := mygo.NewFlyout(opts)
 	m.panel = panel
 	panel.OnClosed(func() {
 		if m.panel == panel {
 			m.panel = nil
+			m.panelFromWindow = false
 		}
 	})
 }

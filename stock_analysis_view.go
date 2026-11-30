@@ -456,11 +456,20 @@ func (a *app) flowView(c *ui.Context, d *stockDetail) {
 			for i, pt := range f.Intraday {
 				v := pt.MainNetInflow
 				pct := pt.ChangePercent
+				title := pt.Time
+				if pt.Date != "" {
+					title = pt.Date + " " + pt.Time
+				}
 				pts[i] = seriesPoint{
-					Label:     pt.Time,
-					Primary:   &v,
-					Secondary: &pct,
-					Detail:    fmt.Sprintf("%s  主力净流入 %s  涨跌幅 %+.2f%%", pt.Time, signedMoney(&v), pct),
+					Label:      pt.Time,
+					Primary:    &v,
+					Secondary:  &pct,
+					Detail:     fmt.Sprintf("%s  主力净流入 %s  涨跌幅 %+.2f%%", pt.Time, signedMoney(&v), pct),
+					PopupTitle: title,
+					PopupRows: []chartPopupRow{
+						{label: "主力净流入", value: signedMoney(&v), valueColor: signedChangeColor(v, c.Theme().Text), dotColor: chartPriceLine, boldValue: true},
+						{label: "涨跌幅", value: scalar(&pct, "%", true), valueColor: signedChangeColor(pct, c.Theme().Text), dotColor: chartMAColors[0]},
+					},
 				}
 			}
 			a.seriesPlot(c, &d.fundChartCur[0], seriesPlotSpec{
@@ -497,10 +506,14 @@ func (a *app) flowView(c *ui.Context, d *stockDetail) {
 					lbl = lbl[5:]
 				}
 				detail := fmt.Sprintf("%s  主力净流入 %s", pt.Date, signedMoney(&v))
+				rows := []chartPopupRow{
+					{label: "主力净流入", value: signedMoney(&v), valueColor: signedChangeColor(v, c.Theme().Text), boldValue: true},
+				}
 				if pt.Price != nil {
 					detail += fmt.Sprintf("  股价 %.2f", *pt.Price)
+					rows = append(rows, chartPopupRow{label: "股价", value: fmt.Sprintf("%.2f", *pt.Price), dotColor: chartPriceLine})
 				}
-				pts[i] = seriesPoint{Label: lbl, Primary: &v, Secondary: pt.Price, Detail: detail}
+				pts[i] = seriesPoint{Label: lbl, Primary: &v, Secondary: pt.Price, Detail: detail, PopupTitle: pt.Date, PopupRows: rows}
 			}
 			a.seriesPlot(c, &d.fundChartCur[1], seriesPlotSpec{
 				Key:            "fund-daily",
@@ -537,10 +550,15 @@ func (a *app) flowView(c *ui.Context, d *stockDetail) {
 					lbl = lbl[5:]
 				}
 				pts[i] = seriesPoint{
-					Label:     lbl,
-					Primary:   pt.FinancingNetBuy,
-					Secondary: pt.FinancingBalance,
-					Detail:    fmt.Sprintf("%s  融资净买入 %s  融资余额 %s", pt.Date, signedMoney(pt.FinancingNetBuy), compactQuote(pt.FinancingBalance, "元")),
+					Label:      lbl,
+					Primary:    pt.FinancingNetBuy,
+					Secondary:  pt.FinancingBalance,
+					Detail:     fmt.Sprintf("%s  融资净买入 %s  融资余额 %s", pt.Date, signedMoney(pt.FinancingNetBuy), compactQuote(pt.FinancingBalance, "元")),
+					PopupTitle: pt.Date,
+					PopupRows: []chartPopupRow{
+						{label: "融资净买入", value: signedMoney(pt.FinancingNetBuy), valueColor: numberColor(c, pt.FinancingNetBuy), boldValue: true},
+						{label: "融资余额", value: compactQuote(pt.FinancingBalance, "元"), dotColor: chartPriceLine},
+					},
 				}
 			}
 			a.seriesPlot(c, &d.fundChartCur[2], seriesPlotSpec{
@@ -999,17 +1017,23 @@ func (a *app) hotRankView(c *ui.Context, d *stockDetail) {
 					lbl = lbl[5:]
 				}
 				detail := fmt.Sprintf("%s  第 %d 名", pt.Date, pt.Rank)
+				rows := []chartPopupRow{
+					{label: "人气排名", value: fmt.Sprintf("第 %d 名", pt.Rank), dotColor: chartPriceLine, boldValue: true},
+				}
 				if i > 0 {
 					diff := hist[i-1].Rank - pt.Rank
 					if diff > 0 {
 						detail += fmt.Sprintf("  ↑ 升 %d 名", diff)
+						rows = append(rows, chartPopupRow{label: "较前日", value: fmt.Sprintf("↑ 升 %d 名", diff), valueColor: gainColor})
 					} else if diff < 0 {
 						detail += fmt.Sprintf("  ↓ 降 %d 名", -diff)
+						rows = append(rows, chartPopupRow{label: "较前日", value: fmt.Sprintf("↓ 降 %d 名", -diff), valueColor: lossColor})
 					} else {
 						detail += "  持平"
+						rows = append(rows, chartPopupRow{label: "较前日", value: "持平"})
 					}
 				}
-				pts[i] = seriesPoint{Label: lbl, Primary: &v, Detail: detail}
+				pts[i] = seriesPoint{Label: lbl, Primary: &v, Detail: detail, PopupTitle: pt.Date, PopupRows: rows}
 			}
 			a.seriesPlot(c, &d.hotCursor, seriesPlotSpec{
 				Key:          "hot-rank-trend",
@@ -1108,11 +1132,20 @@ func (a *app) limitUpView(c *ui.Context, d *stockDetail) {
 			if len(lbl) == 10 {
 				lbl = lbl[5:]
 			}
+			rows := []chartPopupRow{
+				{label: "连板高度", value: r.BoardsText, dotColor: chartMAColors[0], boldValue: true},
+				{label: "封单额", value: compactQuote(r.SealMoney, "元"), dotColor: gainColor},
+			}
+			if r.Reason != "" {
+				rows = append(rows, chartPopupRow{label: "原因", value: r.Reason})
+			}
 			pts[i] = seriesPoint{
-				Label:     lbl,
-				Primary:   r.SealMoney,
-				Secondary: &b,
-				Detail:    fmt.Sprintf("%s  %s  封单 %s  %s", r.Date, r.BoardsText, compactQuote(r.SealMoney, "元"), r.Reason),
+				Label:      lbl,
+				Primary:    r.SealMoney,
+				Secondary:  &b,
+				Detail:     fmt.Sprintf("%s  %s  封单 %s  %s", r.Date, r.BoardsText, compactQuote(r.SealMoney, "元"), r.Reason),
+				PopupTitle: r.Date,
+				PopupRows:  rows,
 			}
 		}
 		a.seriesPlot(c, &d.limitCursor, seriesPlotSpec{

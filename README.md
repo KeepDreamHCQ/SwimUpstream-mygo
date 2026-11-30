@@ -31,16 +31,16 @@
 - **成本与盈亏核算**：按移动平均法自动计算持仓成本、持仓市值、总盈亏与当日盈亏，支持港股多币种分组切换。
 - **费率与交割单识别**：支持在「设置」中配置佣金费率并自动计费，支持导入 PDF、PNG 或 JPG 交割单本地识别佣金费率。
 
-### 菜单栏常驻概览（macOS）
-- **快速看盘**：点击 macOS 菜单栏图标即可查看总市值、当日盈亏、持仓和自选实时行情；关闭主窗口后可随时从菜单栏或 Dock 重新唤起。
-- **状态栏实时价格**：支持在「设置」中将菜单栏图标切换为 1–2 只关注股票的实时价格显示，并根据涨跌自动着色。
+### 菜单栏与状态栏概览
+- **快速看盘**：点击 macOS 菜单栏图标、Windows 系统托盘图标或窗口顶部自定义标题栏入口，即可查看总市值、当日盈亏、持仓和自选实时行情；关闭主窗口后可随时从菜单栏 / 系统托盘重新唤起（Windows 托盘支持右键「退出」）。
+- **状态栏实时价格**：支持在「设置」中将状态栏切换为 1–2 只关注股票的实时价格胶囊，并根据涨跌自动着色（macOS 显示在顶部菜单栏，Windows 显示在窗口顶部自定义标题栏并同步托盘悬停提示）。
 
 ## 下载与安装
 
 前往 [GitHub Releases](https://github.com/KeepDreamHCQ/SwimUpstream-mygo/releases) 下载对应平台安装包：
 
-- **macOS（Apple Silicon / Intel 通用）**：下载 `swimupstream-1.0.0-macos-universal.dmg`，打开后将 `SwimUpstream.app` 拖入「应用程序」文件夹即可使用。
-- **Windows（64 位）**：下载 `swimupstream-1.0.0-windows-amd64.zip`，解压后运行 `SwimUpstream.exe`。
+- **macOS（Apple Silicon / Intel 通用）**：下载 `swimupstream-1.0.1-macos-universal.dmg`，打开后将 `SwimUpstream.app` 拖入「应用程序」文件夹即可使用。
+- **Windows（64 位）**：下载 `swimupstream-1.0.1-windows-amd64.zip`，解压后运行 `SwimUpstream.exe`。
 
 ## 本地开发与构建
 

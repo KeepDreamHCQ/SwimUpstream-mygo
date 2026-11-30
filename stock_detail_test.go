@@ -219,6 +219,85 @@ func TestQuoteSummaryUsesOneTradingDay(t *testing.T) {
 	}
 }
 
+func TestStockDetailHighLowPercentAtBothWindowSizes(t *testing.T) {
+	f := func(v float64) *float64 { return &v }
+	cases := []struct {
+		value, prev *float64
+		digits      int
+		want        string
+	}{
+		{nil, f(7.83), 2, "—"},
+		{f(8.05), nil, 2, "8.05"},
+		{f(8.05), f(0), 2, "8.05"},
+		{f(8.05), f(7.83), 2, "8.05(+2.81%)"},
+		{f(7.81), f(7.83), 2, "7.81(-0.26%)"},
+		{f(7.83), f(7.83), 2, "7.83(0.00%)"},
+		{f(435), f(430), 4, "435.0000(+1.16%)"},
+	}
+	for _, tc := range cases {
+		if got := priceWithPercent(tc.value, tc.prev, tc.digits); got != tc.want {
+			t.Fatalf("priceWithPercent(%v, %v, %d) = %q, want %q", tc.value, tc.prev, tc.digits, got, tc.want)
+		}
+	}
+
+	now := time.Date(2026, 11, 24, 13, 34, 0, 0, market.Beijing)
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a := stockDetailFixture(t)
+			d := a.market.detail
+			d.raw.value = nil
+			d.quote = marketRead[market.Quote]{at: now, value: market.Quote{
+				PreviousClose: 78_300,
+				Open:          78_500,
+				High:          80_500,
+				Low:           78_100,
+				Last:          market.MinuteQuote{At: now, Price: 80_200},
+			}}
+			view := ui.NewTester(a.view, size[0], size[1])
+			for _, want := range []string{"8.05(+2.81%)", "7.81(-0.26%)"} {
+				if !view.HasText(want) {
+					t.Fatalf("missing high/low percentage %q at %v: %q", want, size, view.Texts())
+				}
+			}
+			for _, label := range []string{"今开", "昨收", "最高", "最低"} {
+				node, ok := view.AccessByRole(ui.RoleStatus, label)
+				if !ok || node.Offscreen || node.Bounds.W < 20 || node.Bounds.X+node.Bounds.W > float32(size[0]) {
+					t.Fatalf("%s label layout broken at %v: %+v", label, size, node)
+				}
+			}
+
+			// Long HK 4-decimal high/low values must not squash labels or overflow the row at minimum width.
+			d.stock = market.Stock{Code: "00700.HK", Exchange: "HK", Currency: "HKD", Name: "腾讯控股"}
+			d.quote.value = market.Quote{
+				PreviousClose: 4_300_000,
+				Open:          4_310_000,
+				High:          4_350_000,
+				Low:           4_280_000,
+				Last:          market.MinuteQuote{At: now, Price: 4_320_000},
+			}
+			view.Frame()
+			for _, want := range []string{"435.0000(+1.16%)", "428.0000(-0.47%)"} {
+				if !view.HasText(want) {
+					t.Fatalf("missing HK high/low percentage %q at %v: %q", want, size, view.Texts())
+				}
+			}
+			for _, label := range []string{"最高", "最低"} {
+				node, ok := view.AccessByRole(ui.RoleStatus, label)
+				if !ok || node.Offscreen || node.Bounds.W < 20 || node.Bounds.X+node.Bounds.W > float32(size[0]) {
+					t.Fatalf("%s label squashed with HK value at %v: %+v", label, size, node)
+				}
+			}
+
+			// Without previous close, high/low fall back to bare prices without parentheses.
+			d.quote.value.PreviousClose = 0
+			view.Frame()
+			if !view.HasText("435.0000") || !view.HasText("428.0000") || view.HasText("435.0000(") || view.HasText("428.0000(") {
+				t.Fatalf("unexpected percentage without previous close at %v: %q", size, view.Texts())
+			}
+		})
+	}
+}
+
 func sampleStockBars(now time.Time) []market.Bar {
 	var bars []market.Bar
 	for day := -425; day <= 0; day++ {
@@ -310,7 +389,7 @@ func TestStockDetailChartAtBothWindowSizes(t *testing.T) {
 			if err := view.Click("恢复默认"); err != nil {
 				t.Fatal(err)
 			}
-			if d.period != dayChart || !d.indicators.macd || !d.indicators.ma[3] || d.adjust != market.ForwardAdjusted {
+			if d.period != dayChart || !d.indicators.macd || d.indicators.ma != [len(averages)]bool{} || d.indicators.extremes || !d.showSHIndex || !d.showMainFlow || d.adjust != market.ForwardAdjusted {
 				t.Fatal("default chart settings were not restored")
 			}
 		})
@@ -1265,7 +1344,7 @@ func TestStockDetailPersistenceAndRealtimeQuoteAtBothWindowSizes(t *testing.T) {
 				view.Scroll(w/2, h-30, 0, -120)
 			}
 			view.Frame()
-			for _, live := range []string{"8.02", "+0.19  +2.43%", "8.05", "7.81", "3.07%"} {
+			for _, live := range []string{"8.02", "+0.19  +2.43%", "8.05(+2.81%)", "7.81(-0.26%)", "3.07%"} {
 				if !view.HasText(live) {
 					t.Fatalf("missing realtime value %q after quote update: %q", live, view.Texts())
 				}
@@ -1953,5 +2032,1160 @@ func TestStockDetailSevenSectionsAndOverlaysAtBothWindowSizes(t *testing.T) {
 	}
 	if pool, ok := reader.detailCache.limitPool("2026-11-25", now); !ok || len(pool) != 1 || pool[0].Code != "601288" {
 		t.Fatalf("shared settled limit pool did not persist: %+v %v", pool, ok)
+	}
+}
+
+func TestOrderBookModeTabsStayOnSingleRow(t *testing.T) {
+	now := time.Date(2026, 11, 30, 9, 56, 0, 0, market.Beijing)
+	books := []struct {
+		name  string
+		weibi string
+		book  market.OrderBook
+	}{
+		{
+			name:  "normal",
+			weibi: "委 +25.93%",
+			book: market.OrderBook{
+				At:   now,
+				Buy:  [5]market.OrderLevel{{Price: 41_060, Volume: 800}, {Price: 41_040, Volume: 300}, {Price: 41_030, Volume: 400}, {Price: 41_010, Volume: 3400}, {Price: 41_000, Volume: 1900}},
+				Sell: [5]market.OrderLevel{{Price: 41_070, Volume: 1000}, {Price: 41_090, Volume: 1500}, {Price: 41_100, Volume: 100}, {Price: 41_130, Volume: 500}, {Price: 41_160, Volume: 900}},
+			},
+		},
+		{
+			name:  "extreme_weibi",
+			weibi: "委 -100.00%",
+			book: market.OrderBook{
+				At:   now,
+				Sell: [5]market.OrderLevel{{Price: 41_070, Volume: 1000}},
+			},
+		},
+	}
+	for _, tc := range books {
+		for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+			t.Run(fmt.Sprintf("%s/%dx%d", tc.name, size[0], size[1]), func(t *testing.T) {
+				a := stockDetailFixture(t)
+				d := a.market.detail
+				d.period = intradayChart
+				book := tc.book
+				d.quote.value.OrderBook = &book
+
+				view := ui.NewTester(a.view, size[0], size[1])
+				w, h := float32(size[0]), float32(size[1])
+				if size[0] < 780 {
+					view.Scroll(w/2, h-30, 0, 380)
+				}
+				tabList, listOK := view.AccessByRole(ui.RoleTabList, "盘口口径")
+				volTab, volOK := view.AccessByRole(ui.RoleTab, "量")
+				amtTab, amtOK := view.AccessByRole(ui.RoleTab, "额")
+				titleBounds, titleOK := view.Find("五档")
+				weibiBounds, weibiOK := view.Find(tc.weibi)
+				if !listOK || !volOK || !amtOK || !titleOK || !weibiOK {
+					t.Fatalf("missing order book header elements: list=%v vol=%v amt=%v title=%v weibi=%v texts=%q",
+						listOK, volOK, amtOK, titleOK, weibiOK, view.Texts())
+				}
+				if volTab.Bounds.Y != amtTab.Bounds.Y || amtTab.Bounds.X < volTab.Bounds.X+volTab.Bounds.W ||
+					tabList.Bounds.H != fieldHeight {
+					t.Fatalf("量/额 tabs wrapped or overlapped: vol=%+v amt=%+v list=%+v",
+						volTab.Bounds, amtTab.Bounds, tabList.Bounds)
+				}
+				if titleBounds.W == 0 || weibiBounds.W == 0 ||
+					titleBounds.X+titleBounds.W > weibiBounds.X || weibiBounds.X+weibiBounds.W > tabList.Bounds.X {
+					t.Fatalf("order book header clipped or overlapped: title=%+v weibi=%+v list=%+v",
+						titleBounds, weibiBounds, tabList.Bounds)
+				}
+				// Verify period tabs still fit one row at default width and wrap cleanly at min width.
+				if periodList, ok := view.AccessByRole(ui.RoleTabList, "行情周期"); !ok {
+					t.Fatalf("missing 行情周期 tab list")
+				} else if size[0] == windowWidth && periodList.Bounds.H != fieldHeight {
+					t.Fatalf("行情周期 wrapped at default width: %+v", periodList.Bounds)
+				} else if size[0] == minWindowWidth && periodList.Bounds.H <= fieldHeight {
+					t.Fatalf("行情周期 should wrap at min width: %+v", periodList.Bounds)
+				}
+			})
+		}
+	}
+}
+
+func TestAlignIndexOverlayAcrossPeriods(t *testing.T) {
+	t.Run("intraday aligns on previous close and leaves HK non-A hours blank", func(t *testing.T) {
+		day := time.Date(2026, 11, 30, 0, 0, 0, 0, market.Beijing)
+		stockPoints := []chartPoint{
+			{bar: market.Bar{At: day.Add(9*time.Hour + 30*time.Minute), Close: 10.05}},
+			{bar: market.Bar{At: day.Add(9*time.Hour + 31*time.Minute), Close: 10.20}},
+			{bar: market.Bar{At: day.Add(11*time.Hour + 45*time.Minute), Close: 10.30}}, // HK-only session
+		}
+		idxQuote := market.Quote{
+			PreviousClose: 36_000_000, // 3600.00
+			Minutes: []market.MinuteQuote{
+				{At: day.Add(9*time.Hour + 30*time.Minute), Price: 36_000_000}, // 3600.00 (0%)
+				{At: day.Add(9*time.Hour + 31*time.Minute), Price: 36_360_000}, // 3636.00 (+1%)
+			},
+		}
+		ov := alignIndexOverlay(stockPoints, intradayChart, 10.0, idxQuote, nil)
+		if !ov.hasAny || len(ov.points) != 3 {
+			t.Fatalf("unexpected overlay: %+v", ov)
+		}
+		if !ov.points[0].valid || math.Abs(ov.points[0].mapped-10.0) > 1e-6 || math.Abs(ov.points[0].pct) > 1e-6 {
+			t.Fatalf("point 0 = %+v, want mapped=10.0 pct=0", ov.points[0])
+		}
+		if !ov.points[1].valid || math.Abs(ov.points[1].mapped-10.10) > 1e-6 || math.Abs(ov.points[1].pct-0.01) > 1e-6 {
+			t.Fatalf("point 1 = %+v, want mapped=10.10 pct=+0.01", ov.points[1])
+		}
+		if ov.points[2].valid {
+			t.Fatalf("HK-only minute should remain unmatched: %+v", ov.points[2])
+		}
+		// Different trading dates should not align.
+		otherDay := day.AddDate(0, 0, -1)
+		staleIdx := market.Quote{
+			PreviousClose: 36_000_000,
+			Minutes:       []market.MinuteQuote{{At: otherDay.Add(9*time.Hour + 30*time.Minute), Price: 36_000_000}},
+		}
+		if mismatch := alignIndexOverlay(stockPoints, intradayChart, 10.0, staleIdx, nil); mismatch.hasAny {
+			t.Fatalf("mismatched intraday date should not align: %+v", mismatch)
+		}
+	})
+
+	t.Run("daily kline re-anchors on visible window slice", func(t *testing.T) {
+		d1 := time.Date(2026, 11, 24, 0, 0, 0, 0, market.Beijing)
+		d2 := time.Date(2026, 11, 25, 0, 0, 0, 0, market.Beijing)
+		d3 := time.Date(2026, 11, 26, 0, 0, 0, 0, market.Beijing)
+		allPoints := []chartPoint{
+			{bar: market.Bar{At: d1, Close: 10.0}},
+			{bar: market.Bar{At: d2, Close: 20.0}},
+			{bar: market.Bar{At: d3, Close: 22.0}},
+		}
+		idxBars := []market.Bar{
+			{At: d1, Open: 3000, High: 3000, Low: 3000, Close: 3000},
+			{At: d2, Open: 3600, High: 3600, Low: 3600, Close: 3600},
+			{At: d3, Open: 3600, High: 3780, Low: 3600, Close: 3780}, // +5% vs d2
+		}
+		// Slice to [d2, d3] simulating candle zoom/pan.
+		ov := alignIndexOverlay(allPoints[1:], dayChart, 0, market.Quote{}, idxBars)
+		if !ov.hasAny || len(ov.points) != 2 {
+			t.Fatalf("unexpected zoomed overlay: %+v", ov)
+		}
+		if math.Abs(ov.points[0].mapped-20.0) > 1e-6 || math.Abs(ov.points[0].pct) > 1e-6 {
+			t.Fatalf("first visible point should anchor at stock close: %+v", ov.points[0])
+		}
+		if math.Abs(ov.points[1].pct-0.05) > 1e-6 || math.Abs(ov.points[1].mapped-21.0) > 1e-6 {
+			t.Fatalf("second visible point = %+v, want pct=+0.05 mapped=21.0", ov.points[1])
+		}
+	})
+
+	t.Run("week ISOWeek, quarter, year and 60m aggregation align", func(t *testing.T) {
+		// Week: HK finishes Thursday 2026-11-26, SSE finishes Friday 2026-11-27 (same ISO week).
+		wkStock := []chartPoint{
+			{bar: market.Bar{At: time.Date(2026, 11, 20, 0, 0, 0, 0, market.Beijing), Close: 100}},
+			{bar: market.Bar{At: time.Date(2026, 11, 26, 0, 0, 0, 0, market.Beijing), Close: 110}},
+		}
+		wkIdx := []market.Bar{
+			{At: time.Date(2026, 11, 20, 0, 0, 0, 0, market.Beijing), Close: 3500},
+			{At: time.Date(2026, 11, 27, 0, 0, 0, 0, market.Beijing), Close: 3570}, // +2%
+		}
+		wkOv := alignIndexOverlay(wkStock, weekChart, 0, market.Quote{}, wkIdx)
+		if !wkOv.hasAny || !wkOv.points[1].valid || math.Abs(wkOv.points[1].pct-0.02) > 1e-6 {
+			t.Fatalf("week ISOWeek alignment failed: %+v", wkOv)
+		}
+
+		// Quarter & Year derived from monthly index bars.
+		monthIdx := []market.Bar{
+			{At: time.Date(2025, 3, 31, 0, 0, 0, 0, market.Beijing), Open: 3000, High: 3100, Low: 2950, Close: 3000},
+			{At: time.Date(2025, 6, 30, 0, 0, 0, 0, market.Beijing), Open: 3000, High: 3350, Low: 2980, Close: 3300}, // +10%
+			{At: time.Date(2026, 3, 31, 0, 0, 0, 0, market.Beijing), Open: 3300, High: 3700, Low: 3200, Close: 3630}, // +10% YoY vs 2025 close 3300
+		}
+		qPoints := []chartPoint{
+			{bar: market.Bar{At: time.Date(2025, 3, 31, 0, 0, 0, 0, market.Beijing), Close: 50}},
+			{bar: market.Bar{At: time.Date(2025, 6, 30, 0, 0, 0, 0, market.Beijing), Close: 52}},
+		}
+		qOv := alignIndexOverlay(qPoints, quarterChart, 0, market.Quote{}, monthIdx)
+		if !qOv.hasAny || math.Abs(qOv.points[1].pct-0.10) > 1e-6 {
+			t.Fatalf("quarter alignment failed: %+v", qOv)
+		}
+		yPoints := []chartPoint{
+			{bar: market.Bar{At: time.Date(2025, 12, 31, 0, 0, 0, 0, market.Beijing), Close: 50}},
+			{bar: market.Bar{At: time.Date(2026, 11, 30, 0, 0, 0, 0, market.Beijing), Close: 60}},
+		}
+		yOv := alignIndexOverlay(yPoints, yearChart, 0, market.Quote{}, monthIdx)
+		if !yOv.hasAny || math.Abs(yOv.points[1].pct-0.10) > 1e-6 {
+			t.Fatalf("year alignment failed: %+v", yOv)
+		}
+
+		// 60m derived from 5m index bars.
+		day := time.Date(2026, 11, 30, 0, 0, 0, 0, market.Beijing)
+		fiveIdx := []market.Bar{
+			{At: day.Add(10*time.Hour + 30*time.Minute), Open: 3600, High: 3610, Low: 3590, Close: 3600},
+			{At: day.Add(11*time.Hour + 30*time.Minute), Open: 3600, High: 3650, Low: 3595, Close: 3636}, // +1%
+		}
+		hPoints := []chartPoint{
+			{bar: market.Bar{At: day.Add(10*time.Hour + 30*time.Minute), Close: 20}},
+			{bar: market.Bar{At: day.Add(11*time.Hour + 30*time.Minute), Close: 20.5}},
+		}
+		hOv := alignIndexOverlay(hPoints, hourChart, 0, market.Quote{}, fiveIdx)
+		if !hOv.hasAny || math.Abs(hOv.points[1].pct-0.01) > 1e-6 {
+			t.Fatalf("60m alignment failed: %+v", hOv)
+		}
+	})
+}
+
+func TestShanghaiIndexSharedCachePersistence(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 30, 11, 0, 0, 0, market.Beijing)
+	writer := &app{ctx: t.Context()}
+	writer.openDetailCacheAt(dir)
+	writer.detailCache.saveIndexIntraday(cachedIntraday{
+		PreviousClose: 36_000_000,
+		Minutes: []market.MinuteQuote{
+			{At: time.Date(2026, 11, 30, 9, 30, 0, 0, market.Beijing), Price: 36_100_000},
+			{At: time.Date(2026, 11, 30, 9, 31, 0, 0, market.Beijing), Price: 36_360_000},
+		},
+	}, now)
+	writer.detailCache.saveIndexSeries(market.Day, []market.Bar{
+		{At: time.Date(2026, 11, 27, 0, 0, 0, 0, market.Beijing), Open: 3580, High: 3610, Low: 3570, Close: 3600},
+		{At: time.Date(2026, 11, 30, 0, 0, 0, 0, market.Beijing), Open: 3600, High: 3640, Low: 3590, Close: 3636},
+	}, now)
+
+	reader := &app{ctx: t.Context()}
+	reader.openDetailCacheAt(dir)
+	reader.hydrateShanghaiIndex(intradayChart)
+	reader.hydrateShanghaiIndex(dayChart)
+	if len(reader.shIndex.intraday.value.Minutes) != 2 || reader.shIndex.intraday.value.PreviousClose != 36_000_000 {
+		t.Fatalf("index intraday did not hydrate from shared cache: %+v", reader.shIndex.intraday)
+	}
+	daySlot := reader.shIndex.seriesSlot(market.Day)
+	if len(daySlot.value) != 2 || daySlot.value[1].Close != 3636 {
+		t.Fatalf("index day series did not hydrate from shared cache: %+v", daySlot)
+	}
+}
+
+func TestShanghaiIndexOverlayUIAtBothWindowSizes(t *testing.T) {
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a := stockDetailFixture(t)
+			d := a.market.detail
+			// Populate shared index series matching fixture daily candles.
+			daySlot := d.chartSlot().value
+			var idxBars []market.Bar
+			for i, pt := range daySlot.points {
+				closeVal := 3500.0
+				if i == len(daySlot.points)-1 {
+					closeVal = 3535.0 // +1.00% vs first visible bar at 3500.0
+				}
+				idxBars = append(idxBars, market.Bar{
+					At: pt.bar.At, Open: closeVal, High: closeVal, Low: closeVal, Close: closeVal,
+				})
+			}
+			a.shIndex.seriesSlot(market.Day).value = idxBars
+			a.shIndex.seriesSlot(market.Day).at = time.Now()
+			// Populate shared intraday matching fixture intraday quote.
+			firstMin := d.quote.value.Minutes[0].At
+			lastMin := d.quote.value.Minutes[len(d.quote.value.Minutes)-1].At
+			a.shIndex.intraday.value = market.Quote{
+				PreviousClose: 36_000_000,
+				Minutes: []market.MinuteQuote{
+					{At: firstMin, Price: 36_000_000},
+					{At: lastMin, Price: 36_360_000}, // +1.00%
+				},
+				Last: market.MinuteQuote{At: lastMin, Price: 36_360_000},
+			}
+			a.shIndex.intraday.at = time.Now()
+
+			view := ui.NewTester(a.view, size[0], size[1])
+			w, h := float32(size[0]), float32(size[1])
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 120)
+				view.Move(0, 0)
+			}
+
+			// Default on: unified 指标 button replaces standalone 叠加上证, SSE overlay renders immediately.
+			if !d.showSHIndex || !view.HasText("上证指数 ---") || view.HasText("叠加上证") {
+				t.Fatalf("overlay should be on by default without standalone button: %q", view.Texts())
+			}
+			plot, ok := view.AccessByRole(ui.RoleImage, "日 K图")
+			if !ok || !strings.Contains(plot.Description, "上证 3535.00 (同期 +1.00%)") {
+				t.Fatalf("day chart description missing default SSE overlay: %+v", plot)
+			}
+			// Toggling off and back on inside the unified popover updates chart cleanly.
+			if err := view.Click("指标"); err != nil {
+				t.Fatalf("click 指标 failed at %dx%d: %v", size[0], size[1], err)
+			}
+			if !d.indicatorMenuOpen {
+				t.Fatalf("indicator popover did not open at %dx%d", size[0], size[1])
+			}
+			clickIndicatorCheckbox(t, view, "上证指数")
+			if d.showSHIndex || view.HasText("上证指数 ---") {
+				t.Fatalf("overlay did not turn off cleanly at %dx%d: %q", size[0], size[1], view.Texts())
+			}
+			clickIndicatorCheckbox(t, view, "上证指数")
+			if !d.showSHIndex || !view.HasText("上证指数 ---") {
+				t.Fatalf("overlay did not turn back on cleanly at %dx%d: %q", size[0], size[1], view.Texts())
+			}
+			view.Key(0, ui.KeyEscape)
+			view.Move(0, 0)
+			if d.indicatorMenuOpen {
+				t.Fatalf("Escape did not close indicator popover at %dx%d", size[0], size[1])
+			}
+
+			// Switch to intraday and verify previous-close alignment readout.
+			d.period = intradayChart
+			view.Frame()
+			intraPlot, ok := view.AccessByRole(ui.RoleImage, "分时图")
+			if !ok || !strings.Contains(intraPlot.Description, "上证 3636.00 (+1.00%)") {
+				t.Fatalf("intraday description missing SSE overlay: %+v", intraPlot)
+			}
+
+			// Error state surfaces message and adjacent retry button.
+			a.shIndex.intraday.value = market.Quote{}
+			a.shIndex.intraday.err = errors.New("网络异常")
+			view.Frame()
+			if !view.HasText("上证指数获取失败 · 网络异常") {
+				t.Fatalf("missing index error label: %q", view.Texts())
+			}
+			if retry, ok := view.AccessByRole(ui.RoleButton, "重试上证指数"); !ok || retry.Disabled {
+				t.Fatalf("missing retry button for index error: %+v", retry)
+			}
+
+			// Loading state shows loading indicator when no data is cached.
+			pending, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			a.shIndex.intraday.err = nil
+			a.shIndex.intraday.pending = pending
+			view.Frame()
+			if !view.HasText("上证指数加载中…") {
+				t.Fatalf("missing index loading status: %q", view.Texts())
+			}
+			a.shIndex.intraday.pending = nil
+
+			// Reset chart restores SSE overlay to default on.
+			d.showSHIndex = false
+			d.resetChart()
+			view.Frame()
+			if !d.showSHIndex || !view.HasText("上证指数 ---") {
+				t.Fatalf("resetChart did not restore default SSE overlay: %q", view.Texts())
+			}
+		})
+	}
+}
+
+func TestAlignMainFlowOverlayAcrossPeriods(t *testing.T) {
+	t.Run("intraday matches date, preserves inflow/outflow, handles legacy cache", func(t *testing.T) {
+		day := time.Date(2026, 11, 30, 0, 0, 0, 0, market.Beijing)
+		in1, out1 := 1_970_381_149.0, 2_221_957_005.0
+		points := []chartPoint{
+			{bar: market.Bar{At: day.Add(9*time.Hour + 30*time.Minute), Close: 1458}},
+			{bar: market.Bar{At: day.Add(9*time.Hour + 31*time.Minute), Close: 1465}},
+			{bar: market.Bar{At: day.Add(9*time.Hour + 32*time.Minute), Close: 1466}},
+		}
+		fund := market.FundAnalysis{
+			Intraday: []market.FundIntradayPoint{
+				{Time: "09:30", Date: "2026-11-30", MainNetInflow: 50_000_000},
+				{Time: "09:31", Date: "2026-11-30", MainNetInflow: -251_575_856, MainInflow: &in1, MainOutflow: &out1},
+			},
+		}
+		ov := alignMainFlowOverlay(points, intradayChart, fund, day, nil)
+		if !ov.hasAny || !ov.intraday || len(ov.points) != 3 {
+			t.Fatalf("unexpected intraday overlay: %+v", ov)
+		}
+		if !ov.points[0].valid || ov.points[0].net != 50_000_000 {
+			t.Fatalf("point 0 mismatch: %+v", ov.points[0])
+		}
+		if !ov.points[1].valid || ov.points[1].net != -251_575_856 || ov.points[1].inflow == nil || *ov.points[1].inflow != in1 || ov.points[1].outflow == nil || *ov.points[1].outflow != out1 {
+			t.Fatalf("point 1 mismatch: %+v", ov.points[1])
+		}
+		if ov.points[2].valid {
+			t.Fatalf("unmatched minute should remain invalid: %+v", ov.points[2])
+		}
+
+		// Mismatched date is rejected.
+		staleFund := market.FundAnalysis{
+			Intraday: []market.FundIntradayPoint{{Time: "09:30", Date: "2026-11-27", MainNetInflow: 100}},
+		}
+		if stale := alignMainFlowOverlay(points, intradayChart, staleFund, day, nil); stale.hasAny {
+			t.Fatalf("mismatched trading day should not align: %+v", stale)
+		}
+
+		// Legacy cache without Date falls back to fundAt Beijing date.
+		legacyFund := market.FundAnalysis{
+			Intraday: []market.FundIntradayPoint{{Time: "09:30", MainNetInflow: 12_000_000}},
+		}
+		if okOv := alignMainFlowOverlay(points, intradayChart, legacyFund, day.Add(10*time.Hour), nil); !okOv.hasAny || !okOv.points[0].valid {
+			t.Fatalf("legacy intraday cache on same day should align: %+v", okOv)
+		}
+		if badOv := alignMainFlowOverlay(points, intradayChart, legacyFund, day.AddDate(0, 0, -1), nil); badOv.hasAny {
+			t.Fatalf("legacy intraday cache from previous day should not align: %+v", badOv)
+		}
+	})
+
+	t.Run("daily merges EastMoney history with Tencent live today and slices cleanly", func(t *testing.T) {
+		d1 := time.Date(2026, 11, 25, 0, 0, 0, 0, market.Beijing)
+		d2 := time.Date(2026, 11, 26, 0, 0, 0, 0, market.Beijing)
+		d3 := time.Date(2026, 11, 27, 0, 0, 0, 0, market.Beijing)
+		d4 := time.Date(2026, 11, 30, 0, 0, 0, 0, market.Beijing)
+		points := []chartPoint{
+			{bar: market.Bar{At: d1, Close: 10}},
+			{bar: market.Bar{At: d2, Close: 11}},
+			{bar: market.Bar{At: d3, Close: 12}},
+			{bar: market.Bar{At: d4, Close: 12.5}},
+		}
+		emDaily := []market.FundDailyPoint{
+			{Date: "2026-11-26", MainNetIn: 80_000_000},
+			{Date: "2026-11-27", MainNetIn: -90_000_000},
+		}
+		fund := market.FundAnalysis{
+			Daily: []market.FundDailyPoint{
+				{Date: "2026-11-27", MainNetIn: -95_000_000}, // Tencent overrides overlap
+				{Date: "2026-11-30", MainNetIn: 125_000_000}, // Today live bar
+			},
+		}
+		ov := alignMainFlowOverlay(points[1:], dayChart, fund, d4, emDaily)
+		if !ov.hasAny || ov.intraday || len(ov.points) != 3 {
+			t.Fatalf("unexpected daily overlay: %+v", ov)
+		}
+		if ov.points[0].net != 80_000_000 || ov.points[1].net != -95_000_000 || ov.points[2].net != 125_000_000 {
+			t.Fatalf("daily merge values wrong: %+v", ov.points)
+		}
+	})
+
+	t.Run("week and month aggregate daily flows and drop stubby leading bucket", func(t *testing.T) {
+		// Build 26 daily points: 1 stub day at end of Sep (2026-09-30, Wed) + 25 days across Oct & Nov.
+		var emDaily []market.FundDailyPoint
+		emDaily = append(emDaily, market.FundDailyPoint{Date: "2026-09-30", MainNetIn: 999_000_000})
+		for d := 1; d <= 20; d++ {
+			emDaily = append(emDaily, market.FundDailyPoint{
+				Date:      fmt.Sprintf("2026-10-%02d", d),
+				MainNetIn: 10_000_000,
+			})
+		}
+		for d := 2; d <= 6; d++ {
+			emDaily = append(emDaily, market.FundDailyPoint{
+				Date:      fmt.Sprintf("2026-11-%02d", d),
+				MainNetIn: -5_000_000,
+			})
+		}
+		monthPoints := []chartPoint{
+			{bar: market.Bar{At: time.Date(2026, 9, 30, 0, 0, 0, 0, market.Beijing), Close: 10}},
+			{bar: market.Bar{At: time.Date(2026, 10, 30, 0, 0, 0, 0, market.Beijing), Close: 11}},
+			{bar: market.Bar{At: time.Date(2026, 11, 6, 0, 0, 0, 0, market.Beijing), Close: 12}},
+		}
+		mOv := alignMainFlowOverlay(monthPoints, monthChart, market.FundAnalysis{}, time.Now(), emDaily)
+		if !mOv.hasAny || mOv.points[0].valid {
+			t.Fatalf("stubby leading month bucket should be dropped: %+v", mOv.points)
+		}
+		if !mOv.points[1].valid || mOv.points[1].net != 200_000_000 {
+			t.Fatalf("October month sum mismatch: %+v", mOv.points[1])
+		}
+		if !mOv.points[2].valid || mOv.points[2].net != -25_000_000 {
+			t.Fatalf("November in-progress month sum mismatch: %+v", mOv.points[2])
+		}
+
+		// Week aggregation across ISOWeek boundary (HK Thu vs A-share Fri in same week).
+		wkDaily := []market.FundDailyPoint{
+			{Date: "2026-11-23", MainNetIn: 30_000_000},
+			{Date: "2026-11-27", MainNetIn: -10_000_000},
+		}
+		wkPoints := []chartPoint{
+			{bar: market.Bar{At: time.Date(2026, 11, 26, 0, 0, 0, 0, market.Beijing), Close: 100}},
+		}
+		wkOv := alignMainFlowOverlay(wkPoints, weekChart, market.FundAnalysis{}, time.Now(), wkDaily)
+		if !wkOv.hasAny || !wkOv.points[0].valid || wkOv.points[0].net != 20_000_000 {
+			t.Fatalf("weekly ISOWeek aggregation mismatch: %+v", wkOv.points)
+		}
+	})
+
+	t.Run("unsupported periods return false and empty overlay", func(t *testing.T) {
+		pts := []chartPoint{{bar: market.Bar{At: time.Date(2026, 11, 30, 10, 0, 0, 0, market.Beijing), Close: 10}}}
+		for _, p := range []int{fiveDayChart, quarterChart, yearChart, twoHourChart, hourChart, halfHourChart, quarterHourChart, fiveMinuteChart, oneMinuteChart} {
+			if supportsMainFlowPeriod(p) {
+				t.Fatalf("period %d should not support main flow", p)
+			}
+			if ov := alignMainFlowOverlay(pts, p, market.FundAnalysis{}, time.Now(), nil); ov.hasAny {
+				t.Fatalf("unsupported period %d returned non-empty overlay: %+v", p, ov)
+			}
+		}
+	})
+}
+
+func TestDailyFlowCachePersistence(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 30, 11, 0, 0, 0, market.Beijing)
+	writer := &app{ctx: t.Context()}
+	writer.openDetailCacheAt(dir)
+	writer.detailCache.saveDailyFlow("600519", []market.FundDailyPoint{
+		{Date: "2026-11-26", MainNetIn: 50_000_000},
+		{Date: "bad", MainNetIn: 1},
+		{Date: "2026-11-27", MainNetIn: -99_238_944},
+	}, now)
+
+	reader := &app{ctx: t.Context()}
+	reader.openDetailCacheAt(dir)
+	d := newStockDetail(market.StockByCode("600519"))
+	reader.hydrateStockDetail(d)
+	if len(d.dailyFlow.value) != 2 || d.dailyFlow.value[0].Date != "2026-11-26" || d.dailyFlow.value[1].MainNetIn != -99_238_944 {
+		t.Fatalf("daily flow did not hydrate cleanly from disk cache: %+v", d.dailyFlow)
+	}
+}
+
+func TestMainFlowOverlayUIAtBothWindowSizes(t *testing.T) {
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a := stockDetailFixture(t)
+			d := a.market.detail
+			daySlot := d.chartSlot().value
+			lastDay := daySlot.points[len(daySlot.points)-1].bar.At.In(market.Beijing).Format(time.DateOnly)
+			prevDay := daySlot.points[len(daySlot.points)-2].bar.At.In(market.Beijing).Format(time.DateOnly)
+
+			// Populate SSE index + daily & intraday main flow matching fixture.
+			var idxBars []market.Bar
+			for i, pt := range daySlot.points {
+				closeVal := 3500.0
+				if i == len(daySlot.points)-1 {
+					closeVal = 3535.0
+				}
+				idxBars = append(idxBars, market.Bar{At: pt.bar.At, Open: closeVal, High: closeVal, Low: closeVal, Close: closeVal})
+			}
+			a.shIndex.seriesSlot(market.Day).value = idxBars
+			a.shIndex.seriesSlot(market.Day).at = time.Now()
+
+			d.dailyFlow.value = []market.FundDailyPoint{
+				{Date: prevDay, MainNetIn: -60_000_000},
+				{Date: lastDay, MainNetIn: 125_000_000},
+			}
+			d.dailyFlow.at = time.Now()
+
+			firstMin := d.quote.value.Minutes[0].At.In(market.Beijing)
+			lastMin := d.quote.value.Minutes[len(d.quote.value.Minutes)-1].At.In(market.Beijing)
+			inVal, outVal := 1_970_000_000.0, 2_222_000_000.0
+			d.fund.value = market.FundAnalysis{
+				Intraday: []market.FundIntradayPoint{
+					{Time: firstMin.Format("15:04"), Date: firstMin.Format(time.DateOnly), MainNetInflow: 40_000_000},
+					{Time: lastMin.Format("15:04"), Date: lastMin.Format(time.DateOnly), MainNetInflow: -252_000_000, MainInflow: &inVal, MainOutflow: &outVal},
+				},
+				Daily: []market.FundDailyPoint{
+					{Date: lastDay, MainNetIn: 125_000_000},
+				},
+			}
+			d.fund.at = time.Now()
+
+			view := ui.NewTester(a.view, size[0], size[1])
+			w, h := float32(size[0]), float32(size[1])
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 120)
+				view.Move(0, 0)
+			}
+
+			// Default on for both overlays, with no standalone overlay buttons.
+			if !d.showMainFlow || !d.showSHIndex || !view.HasText("主力净流入") || !view.HasText("主力净流出") || view.HasText("叠加主力") || view.HasText("叠加上证") {
+				t.Fatalf("main flow and SSE overlays should be on by default without standalone buttons: %q", view.Texts())
+			}
+			bothPlot, ok := view.AccessByRole(ui.RoleImage, "日 K图")
+			if !ok || !strings.Contains(bothPlot.Description, "上证 3535.00") || !strings.Contains(bothPlot.Description, "主力净 +1.25亿元") {
+				t.Fatalf("default combined SSE + main flow description incomplete: %+v", bothPlot)
+			}
+			// Toggle both off and back on inside a single open popover session.
+			if err := view.Click("指标"); err != nil {
+				t.Fatalf("click 指标 failed at %dx%d: %v", size[0], size[1], err)
+			}
+			clickIndicatorCheckbox(t, view, "主力资金")
+			if d.showMainFlow || !d.indicatorMenuOpen || view.HasText("主力净流入") {
+				t.Fatalf("main flow overlay did not turn off while keeping popover open at %dx%d: open=%v texts=%q", size[0], size[1], d.indicatorMenuOpen, view.Texts())
+			}
+			clickIndicatorCheckbox(t, view, "上证指数")
+			if d.showSHIndex || !d.indicatorMenuOpen {
+				t.Fatalf("multi-select SSE checkbox failed or closed popover prematurely at %dx%d", size[0], size[1])
+			}
+			clickIndicatorCheckbox(t, view, "主力资金")
+			clickIndicatorCheckbox(t, view, "上证指数")
+			if !d.showMainFlow || !d.showSHIndex || !d.indicatorMenuOpen {
+				t.Fatalf("re-enabling overlays in popover failed at %dx%d", size[0], size[1])
+			}
+			view.Key(0, ui.KeyEscape)
+			view.Move(0, 0)
+
+			// Fault isolation: transient EastMoney error does not block Tencent daily data.
+			d.dailyFlow.err = errors.New("东财连接重置")
+			view.Frame()
+			if view.HasText("主力资金更新失败") || view.HasText("主力资金获取失败") {
+				t.Fatalf("transient EastMoney error should not show error banner when Tencent daily data exists: %q", view.Texts())
+			}
+			d.dailyFlow.err = nil
+
+			// Intraday shows signed net inflow + inflow/outflow breakdown.
+			d.period = intradayChart
+			view.Frame()
+			intraPlot, ok := view.AccessByRole(ui.RoleImage, "分时图")
+			if !ok || !strings.Contains(intraPlot.Description, "主力净 -2.52亿元 (入 19.70亿 / 出 22.22亿)") {
+				t.Fatalf("intraday description missing main flow breakdown: %+v", intraPlot)
+			}
+
+			// Unsupported period displays clear status text.
+			d.period = fiveDayChart
+			d.minutes.value[fiveDayChart] = d.charts[chartChoice{period: dayChart, adjust: market.ForwardAdjusted}].value
+			d.minutes.at = time.Now()
+			view.Frame()
+			if !view.HasText("当前周期暂不支持主力资金") {
+				t.Fatalf("unsupported period should indicate status: %q", view.Texts())
+			}
+
+			// Weekly period displays aggregated legend label.
+			d.period = weekChart
+			d.charts[chartChoice{period: weekChart, adjust: d.adjust}] = d.charts[chartChoice{period: dayChart, adjust: d.adjust}]
+			view.Frame()
+			if !view.HasText("主力净流入(日汇总)") {
+				t.Fatalf("week chart should show daily-aggregated legend: %q", view.Texts())
+			}
+
+			// HK daily uses 港元 currency; HK intraday shows clean empty state without error.
+			origStock := d.stock
+			origFund := d.fund
+			d.stock = market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+			d.fund = marketRead[market.FundAnalysis]{}
+			d.period = dayChart
+			d.dailyFlow.value = []market.FundDailyPoint{{Date: lastDay, MainNetIn: 167_000_000}}
+			view.Frame()
+			hkPlot, ok := view.AccessByRole(ui.RoleImage, "日 K图")
+			if !ok || !strings.Contains(hkPlot.Description, "主力净 +1.67亿港元") {
+				t.Fatalf("HK day chart should format currency as 港元: %+v", hkPlot)
+			}
+			d.period = intradayChart
+			view.Frame()
+			if !view.HasText("暂无同期主力数据") || view.HasText("主力资金获取失败") {
+				t.Fatalf("HK intraday should show clean empty status without error: %q", view.Texts())
+			}
+			d.stock = origStock
+			d.fund = origFund
+
+			// Error & retry button state on A-share intraday.
+			d.fund.value = market.FundAnalysis{}
+			d.fund.err = errors.New("网络超时")
+			view.Frame()
+			if !view.HasText("主力资金获取失败 · 网络超时") {
+				t.Fatalf("missing main flow error label: %q", view.Texts())
+			}
+			if retry, ok := view.AccessByRole(ui.RoleButton, "重试主力资金"); !ok || retry.Disabled {
+				t.Fatalf("missing retry button for main flow error: %+v", retry)
+			}
+
+			// Loading state.
+			pending, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			d.fund.err = nil
+			d.fund.pending = pending
+			view.Frame()
+			if !view.HasText("主力资金加载中…") {
+				t.Fatalf("missing main flow loading status: %q", view.Texts())
+			}
+			d.fund.pending = nil
+
+			// Reset restores both overlays to default on.
+			d.showMainFlow = false
+			d.showSHIndex = false
+			d.resetChart()
+			view.Frame()
+			if !d.showMainFlow || !d.showSHIndex || !view.HasText("主力净流入") {
+				t.Fatalf("resetChart did not restore default main flow & SSE overlays: %q", view.Texts())
+			}
+		})
+	}
+}
+
+func clickIndicatorCheckbox(t *testing.T, view *ui.Tester, label string) {
+	t.Helper()
+	cb, ok := view.AccessByRole(ui.RoleCheckBox, label)
+	if !ok {
+		t.Fatalf("indicator checkbox %q not found in accessibility tree; texts=%q", label, view.Texts())
+	}
+	if cb.Disabled {
+		t.Fatalf("indicator checkbox %q is unexpectedly disabled: %+v", label, cb)
+	}
+	if popup, found := view.AccessByRole(ui.RolePopup, ""); found {
+		clipTop := popup.Bounds.Y + spaceSM
+		clipBot := popup.Bounds.Y + popup.Bounds.H - spaceSM
+		cx, cy := popup.Bounds.X+popup.Bounds.W/2, popup.Bounds.Y+popup.Bounds.H/2
+		for range 8 {
+			if !cb.Offscreen && cb.Bounds.Y >= clipTop && cb.Bounds.Y+cb.Bounds.H <= clipBot {
+				break
+			}
+			dy := float32(80)
+			if cb.Bounds.Y < clipTop {
+				dy = -80
+			}
+			view.Scroll(cx, cy, 0, dy)
+			cb, _ = view.AccessByRole(ui.RoleCheckBox, label)
+		}
+	}
+	if cb.Offscreen || cb.Bounds.W <= 0 || cb.Bounds.H <= 0 {
+		t.Fatalf("indicator checkbox %q remained offscreen/empty: %+v", label, cb)
+	}
+	view.ClickAt(cb.Bounds.X+cb.Bounds.W/2, cb.Bounds.Y+cb.Bounds.H/2)
+}
+
+func countText(texts []string, target string) int {
+	n := 0
+	for _, s := range texts {
+		if s == target {
+			n++
+		}
+	}
+	return n
+}
+
+func TestChartIndicatorPopoverAtBothWindowSizes(t *testing.T) {
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a := stockDetailFixture(t)
+			d := a.market.detail
+			now := d.quote.value.Minutes[0].At
+			d.quote.value.Minutes = []market.MinuteQuote{
+				{At: now.Add(-time.Minute), Price: 78_400, Average: 78_350},
+				{At: now, Price: 78_800, Average: 78_500},
+			}
+			vol := 120_000.0
+			d.minutes.value[fiveDayChart] = fiveDayData([]market.Bar{
+				{At: now.AddDate(0, 0, -1), Open: 7.80, High: 7.90, Low: 7.75, Close: 7.85, Volume: &vol},
+				{At: now, Open: 7.85, High: 7.92, Low: 7.80, Close: 7.88, Volume: &vol},
+			}, d.stock.Code)
+			d.minutes.at = now
+			d.charts[chartChoice{period: quarterChart, adjust: d.adjust}] = d.charts[chartChoice{period: dayChart, adjust: d.adjust}]
+
+			view := ui.NewTester(a.view, size[0], size[1])
+			w, h := float32(size[0]), float32(size[1])
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 120)
+			}
+
+			// 1. Day K: default enables 上证指数/主力资金/成交量/MAVOL5/MACD and keeps MA5-60/BOLL/高低价标注 off.
+			if view.HasText("MA5") || view.HasText("MA10") || view.HasText("MA30") || view.HasText("MA60") {
+				t.Fatalf("MA lines should be off by default on day K: %q", view.Texts())
+			}
+			if err := view.Click("指标"); err != nil {
+				t.Fatalf("open indicator popover on day K: %v", err)
+			}
+			popup, ok := view.AccessByRole(ui.RolePopup, "")
+			if !ok || popup.Bounds.X < 0 || popup.Bounds.Y < 0 || popup.Bounds.X+popup.Bounds.W > w+1 || popup.Bounds.Y+popup.Bounds.H > h+1 {
+				t.Fatalf("indicator popover out of window bounds at %dx%d: %+v", size[0], size[1], popup)
+			}
+			for _, want := range []string{"MA5", "MA10", "MA30", "MA60", "BOLL", "高低价标注", "上证指数", "成交量", "MAVOL5", "MACD", "主力资金"} {
+				if _, found := view.AccessByRole(ui.RoleCheckBox, want); !found {
+					t.Fatalf("missing day K checkbox %q at %dx%d", want, size[0], size[1])
+				}
+			}
+			for _, absent := range []string{"均价", "昨收"} {
+				if _, found := view.AccessByRole(ui.RoleCheckBox, absent); found {
+					t.Fatalf("unexpected intraday checkbox %q on day K", absent)
+				}
+			}
+
+			clickIndicatorCheckbox(t, view, "BOLL")
+			clickIndicatorCheckbox(t, view, "MA5")
+			clickIndicatorCheckbox(t, view, "高低价标注")
+			clickIndicatorCheckbox(t, view, "MACD")
+			clickIndicatorCheckbox(t, view, "成交量")
+			if !d.indicatorMenuOpen {
+				t.Fatal("popover closed prematurely during multi-select")
+			}
+			if !d.indicators.boll || !d.indicators.ma[0] || !d.indicators.extremes || d.indicators.macd || d.indicators.volume {
+				t.Fatalf("unexpected day K indicator flags after multi-select: %+v", d.indicators)
+			}
+			if mavol, ok := view.AccessByRole(ui.RoleCheckBox, "MAVOL5"); !ok || !mavol.Disabled || !view.HasText("需开启成交量") {
+				t.Fatalf("MAVOL5 should disable when volume is unchecked: %+v texts=%q", mavol, view.Texts())
+			}
+			// Re-clicking trigger closes popover; legend reflects toggled indicators.
+			if err := view.Click("指标"); err != nil {
+				t.Fatalf("toggle indicator button to close: %v", err)
+			}
+			if d.indicatorMenuOpen {
+				t.Fatal("re-clicking 指标 did not close popover")
+			}
+			if !view.HasText("BOLL") || !view.HasText("MA5") || view.HasText("MA10") || view.HasText("MACD") || view.HasText("成交量（股）") {
+				t.Fatalf("day K legend did not reflect toggled indicators: %q", view.Texts())
+			}
+
+			// 2. Intraday: only intraday items appear; 均价 and 昨收 toggle legends without breaking pct readout.
+			d.period = intradayChart
+			view.Frame()
+			if !view.HasText("均价") || countText(view.Texts(), "昨收") < 2 {
+				t.Fatalf("intraday legends should show 均价 and 昨收 by default: %q", view.Texts())
+			}
+			if err := view.Click("指标"); err != nil {
+				t.Fatalf("open indicator popover on intraday: %v", err)
+			}
+			for _, want := range []string{"均价", "昨收", "上证指数", "主力资金"} {
+				if _, found := view.AccessByRole(ui.RoleCheckBox, want); !found {
+					t.Fatalf("missing intraday checkbox %q", want)
+				}
+			}
+			for _, absent := range []string{"MA5", "BOLL", "高低价标注", "成交量", "MAVOL5", "MACD"} {
+				if _, found := view.AccessByRole(ui.RoleCheckBox, absent); found {
+					t.Fatalf("unexpected K-line checkbox %q on intraday", absent)
+				}
+			}
+			clickIndicatorCheckbox(t, view, "均价")
+			clickIndicatorCheckbox(t, view, "昨收")
+			view.Key(0, ui.KeyEscape)
+			view.Move(0, 0)
+			// Quote header still has one "昨收" metric label; chart legend's "均价" and "昨收" must be gone.
+			if d.indicators.average || d.indicators.prevClose || view.HasText("均价") || countText(view.Texts(), "昨收") != 1 {
+				t.Fatalf("intraday 均价/昨收 did not hide cleanly: ind=%+v texts=%q", d.indicators, view.Texts())
+			}
+			if intraPlot, ok := view.AccessByRole(ui.RoleImage, "分时图"); !ok || !strings.Contains(intraPlot.Description, "价格 7.88") {
+				t.Fatalf("hiding intraday indicators should preserve price readout: %+v", intraPlot)
+			}
+
+			// HK intraday shows note and disables 主力资金 once unchecked (while allowing user to uncheck carried-over default).
+			origStock := d.stock
+			d.stock = market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+			view.Frame()
+			if err := view.Click("指标"); err != nil {
+				t.Fatalf("open indicator popover on HK intraday: %v", err)
+			}
+			if flowCB, ok := view.AccessByRole(ui.RoleCheckBox, "主力资金"); !ok || flowCB.Disabled || !view.HasText("港股暂不支持") {
+				t.Fatalf("HK intraday with default 主力资金 on should remain uncheckable with note: %+v texts=%q", flowCB, view.Texts())
+			}
+			clickIndicatorCheckbox(t, view, "主力资金")
+			if flowCB, ok := view.AccessByRole(ui.RoleCheckBox, "主力资金"); !ok || d.showMainFlow || !flowCB.Disabled {
+				t.Fatalf("HK intraday should disable 主力资金 once unchecked: flow=%v cb=%+v", d.showMainFlow, flowCB)
+			}
+			view.Key(0, ui.KeyEscape)
+			d.stock = origStock
+
+			// 3. Five-day: exposes 成交量 toggle and disables 主力资金 (or lets user uncheck carried-over state).
+			d.period = fiveDayChart
+			d.indicators.volume = true
+			d.showMainFlow = true
+			view.Frame()
+			if !view.HasText("成交量（股）") {
+				t.Fatalf("five-day chart should display volume legend when enabled: %q", view.Texts())
+			}
+			if err := view.Click("指标"); err != nil {
+				t.Fatalf("open indicator popover on five-day: %v", err)
+			}
+			if flowCB, ok := view.AccessByRole(ui.RoleCheckBox, "主力资金"); !ok || flowCB.Disabled || !view.HasText("五日暂不支持") {
+				t.Fatalf("carried-over enabled 主力资金 on five-day should remain uncheckable: %+v texts=%q", flowCB, view.Texts())
+			}
+			clickIndicatorCheckbox(t, view, "主力资金")
+			if flowCB, ok := view.AccessByRole(ui.RoleCheckBox, "主力资金"); !ok || d.showMainFlow || !flowCB.Disabled {
+				t.Fatalf("unchecking 主力资金 on five-day should turn it off and disable it: flow=%v cb=%+v", d.showMainFlow, flowCB)
+			}
+			clickIndicatorCheckbox(t, view, "成交量")
+			view.Key(0, ui.KeyEscape)
+			if d.indicators.volume || view.HasText("成交量（股）") {
+				t.Fatalf("five-day volume did not hide: ind=%+v texts=%q", d.indicators, view.Texts())
+			}
+
+			// 4. Quarter K disables 主力资金 with 仅日/周/月K reason.
+			d.period = quarterChart
+			view.Frame()
+			if err := view.Click("指标"); err != nil {
+				t.Fatalf("open indicator popover on quarter K: %v", err)
+			}
+			if flowCB, ok := view.AccessByRole(ui.RoleCheckBox, "主力资金"); !ok || !flowCB.Disabled || !view.HasText("仅日/周/月K") {
+				t.Fatalf("quarter K should disable 主力资金 with reason: %+v texts=%q", flowCB, view.Texts())
+			}
+
+			// 5. resetChart restores every flag and closes popover.
+			d.resetChart()
+			view.Frame()
+			if d.indicators != defaultChartIndicators() || !d.showSHIndex || !d.showMainFlow || d.indicatorMenuOpen {
+				t.Fatalf("resetChart did not restore default indicator state: ind=%+v idx=%v flow=%v open=%v",
+					d.indicators, d.showSHIndex, d.showMainFlow, d.indicatorMenuOpen)
+			}
+		})
+	}
+}
+
+func TestChartPopupSpecAndPlacement(t *testing.T) {
+	// 2026-10-08 is a Thursday.
+	day0 := time.Date(2026, 10, 8, 0, 0, 0, 0, market.Beijing)
+	bars := make([]market.Bar, 70)
+	for i := range bars {
+		base := 50.0 + float64(i)*0.2
+		vol := 11_350_000.0
+		amt := 668_000_000.0
+		turn := 4.88
+		bars[i] = market.Bar{
+			At:       day0.AddDate(0, 0, i-60),
+			Open:     base - 0.5,
+			High:     base + 1.0,
+			Low:      base - 1.0,
+			Close:    base,
+			Volume:   &vol,
+			Amount:   &amt,
+			Turnover: &turn,
+		}
+	}
+	// Make index 60 match 2026-10-08 with exact close=59, prev=56.92, latest=43.26.
+	bars[59].Close = 56.92
+	bars[60].At = day0
+	bars[60].Open = 57.00
+	bars[60].Close = 59.00
+	bars[60].High = 60.33
+	bars[60].Low = 56.57
+	bars[69].Close = 43.26
+
+	full := candleData(bars)
+	// Slice starting at index 60 so zoomed-in leftmost candle must rely on prevBeforeStart and latestClose.
+	sliced := full
+	sliced.points = full.points[60:65]
+	chartCtx := chartWindowContext{
+		total:           len(full.points),
+		prevBeforeStart: full.points[59].bar.Close,
+		latestClose:     full.points[69].bar.Close,
+	}
+	stock := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+	ind := defaultChartIndicators()
+	ind.ma = [len(averages)]bool{true, true, true, true}
+	ind.boll = true
+	spec := buildStockPopupSpec("test-popup", stock, dayChart, sliced, indexOverlay{}, mainFlowOverlay{}, ind, 0, chartCtx, 2, ui.Hex("#F5F5F5"), 720, 220, ui.Rect{X: 24, Y: 160, W: 992, H: 236})
+	if spec.title != "2026-10-08" || spec.subtitle != "周四" {
+		t.Fatalf("unexpected popup header: title=%q subtitle=%q", spec.title, spec.subtitle)
+	}
+	rowsByLabel := map[string]chartPopupRow{}
+	for _, g := range spec.groups {
+		for _, r := range g {
+			rowsByLabel[r.label] = r
+		}
+	}
+	for _, want := range []string{"涨跌幅", "至今涨幅", "开盘", "收盘", "最高", "最低", "MA5", "MA10", "MA30", "MA60", "BOLL上", "BOLL中", "BOLL下", "MACD", "DIF", "DEA", "成交量", "MAVOL5", "成交额", "换手率"} {
+		if _, ok := rowsByLabel[want]; !ok {
+			t.Fatalf("missing popup row %q in %+v", want, rowsByLabel)
+		}
+	}
+	if rowsByLabel["涨跌幅"].value != "+3.65%" || rowsByLabel["涨跌幅"].valueColor != gainColor {
+		t.Fatalf("unexpected change row: %+v", rowsByLabel["涨跌幅"])
+	}
+	if rowsByLabel["至今涨幅"].value != "-26.68%" || rowsByLabel["至今涨幅"].valueColor != lossColor {
+		t.Fatalf("unexpected since-change row: %+v", rowsByLabel["至今涨幅"])
+	}
+	if rowsByLabel["成交量"].value != "11.35万手" || rowsByLabel["成交额"].value != "6.68亿" || rowsByLabel["换手率"].value != "4.88%" {
+		t.Fatalf("unexpected volume/amount/turnover rows: vol=%q amt=%q turn=%q", rowsByLabel["成交量"].value, rowsByLabel["成交额"].value, rowsByLabel["换手率"].value)
+	}
+
+	// HK stocks keep shares unit (股) and omit Amount/Turnover when nil.
+	hkSlice := sliced
+	hkPoints := append([]chartPoint(nil), sliced.points...)
+	hkPoints[0].bar.Amount = nil
+	hkPoints[0].bar.Turnover = nil
+	hkSlice.points = hkPoints
+	hkStock := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+	hkSpec := buildStockPopupSpec("hk-popup", hkStock, dayChart, hkSlice, indexOverlay{}, mainFlowOverlay{}, defaultChartIndicators(), 0, chartCtx, 2, ui.Hex("#F5F5F5"), 180, 220, ui.Rect{X: 24, Y: 160, W: 992, H: 236})
+	hkRows := map[string]string{}
+	for _, g := range hkSpec.groups {
+		for _, r := range g {
+			hkRows[r.label] = r.value
+		}
+	}
+	if !strings.HasSuffix(hkRows["成交量"], "股") {
+		t.Fatalf("HK volume should use 股, got %q", hkRows["成交量"])
+	}
+	if _, hasAmt := hkRows["成交额"]; hasAmt {
+		t.Fatalf("nil Amount should be omitted: %+v", hkRows)
+	}
+	if _, hasTurn := hkRows["换手率"]; hasTurn {
+		t.Fatalf("nil Turnover should be omitted: %+v", hkRows)
+	}
+
+	// Placement at default 1040x700: flips left when crosshair is near right edge, stays right when near left edge.
+	rightSpec := spec
+	rightSpec.anchorX = 840
+	rightSide := placeChartPopup(rightSpec, windowWidth, windowHeight)
+	if rightSide.twoColumns {
+		t.Fatalf("default window should use single-column popup: %+v", rightSide)
+	}
+	if rightSide.x+rightSide.w > rightSpec.anchorX-chartPopupGapX+0.5 || rightSide.x < chartPopupMargin || rightSide.y < chartPopupMargin || rightSide.y+rightSide.h > windowHeight-chartPopupMargin+0.5 {
+		t.Fatalf("popup did not flip left cleanly at 1040x700: %+v", rightSide)
+	}
+	leftSpec := spec
+	leftSpec.anchorX = 180
+	leftSide := placeChartPopup(leftSpec, windowWidth, windowHeight)
+	if leftSide.x < leftSpec.anchorX+chartPopupGapX-0.5 || leftSide.x+leftSide.w > windowWidth-chartPopupMargin+0.5 {
+		t.Fatalf("popup did not sit right of left crosshair at 1040x700: %+v", leftSide)
+	}
+
+	// Placement at minimum 600x360: automatically switches to balanced two-column compact mode within window bounds.
+	narrowSpec := spec
+	narrowSpec.plotRect = ui.Rect{X: 24, Y: 110, W: 552, H: 222}
+	narrowSpec.anchorX = 480
+	narrow := placeChartPopup(narrowSpec, minWindowWidth, minWindowHeight)
+	if !narrow.twoColumns {
+		t.Fatalf("tall Day K popup should switch to two-column mode in 600x360 window: %+v", narrow)
+	}
+	if narrow.x < chartPopupMargin || narrow.y < chartPopupMargin || narrow.x+narrow.w > minWindowWidth-chartPopupMargin+0.5 || narrow.y+narrow.h > minWindowHeight-chartPopupMargin+0.5 {
+		t.Fatalf("two-column popup overflowed 600x360 window: %+v", narrow)
+	}
+}
+
+func TestChartHoverPopupUIAtBothWindowSizes(t *testing.T) {
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a := stockDetailFixture(t)
+			d := a.market.detail
+			// Populate Amount and Turnover on all day K bars so all popup groups render.
+			slot := d.chartSlot()
+			for i := range slot.value.points {
+				amt := 668_000_000.0
+				turn := 4.88
+				slot.value.points[i].bar.Amount = &amt
+				slot.value.points[i].bar.Turnover = &turn
+			}
+			now := d.quote.value.Minutes[0].At
+			d.quote.value.Minutes = []market.MinuteQuote{
+				{At: now.Add(-time.Minute), Price: 78_400, Average: 78_350},
+				{At: now, Price: 78_800, Average: 78_500},
+			}
+			price := 7.88
+			d.fund = marketRead[market.FundAnalysis]{
+				at: now,
+				value: market.FundAnalysis{
+					Daily: []market.FundDailyPoint{
+						{Date: "2026-11-27", MainNetIn: -12_000_000, Price: &price},
+						{Date: "2026-11-30", MainNetIn: 35_000_000, Price: &price},
+					},
+				},
+			}
+
+			view := ui.NewTester(a.view, size[0], size[1])
+			w, h := float32(size[0]), float32(size[1])
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 120)
+				view.Move(0, 0)
+			}
+
+			// At rest, popup is hidden.
+			if view.HasText("至今涨幅") {
+				t.Fatalf("hover popup should not show at rest: %q", view.Texts())
+			}
+
+			plot, ok := view.AccessByRole(ui.RoleImage, "日 K图")
+			if !ok {
+				t.Fatal("day K chart not found")
+			}
+
+			// Hover on the left side of the chart -> popup shows to the right of pointer and stays inside window.
+			leftX := plot.Bounds.X + chartLeft + (plot.Bounds.W-chartLeft-chartRight)*0.25
+			midY := plot.Bounds.Y + plot.Bounds.H*0.5
+			view.Move(leftX, midY)
+			for _, want := range []string{"涨跌幅", "至今涨幅", "开盘", "收盘", "最高", "最低", "MACD", "DIF", "DEA", "成交量", "MAVOL5", "成交额", "换手率"} {
+				if !view.HasText(want) {
+					t.Fatalf("hover popup missing %q at %dx%d: texts=%q", want, size[0], size[1], view.Texts())
+				}
+			}
+			if view.HasText("MA5") {
+				t.Fatalf("default hover popup should not show MA5 while MA5 is off by default: %q", view.Texts())
+			}
+			sinceRect, ok := view.Find("至今涨幅")
+			if !ok || sinceRect.X < 0 || sinceRect.Y < 0 || sinceRect.X+sinceRect.W > w+1 || sinceRect.Y+sinceRect.H > h+1 {
+				t.Fatalf("popup text out of window bounds at %dx%d: %+v", size[0], size[1], sinceRect)
+			}
+			if size[0] == windowWidth && sinceRect.X <= leftX {
+				t.Fatalf("popup should sit right of left crosshair at 1040x700: sinceRect=%+v leftX=%v", sinceRect, leftX)
+			}
+
+			// Hover on the right side -> popup flips to the left side of crosshair and remains inside window.
+			rightX := plot.Bounds.X + chartLeft + (plot.Bounds.W-chartLeft-chartRight)*0.82
+			view.Move(rightX, midY)
+			sinceRight, ok := view.Find("至今涨幅")
+			if !ok || sinceRight.X < 0 || sinceRight.Y < 0 || sinceRight.X+sinceRight.W > w+1 || sinceRight.Y+sinceRight.H > h+1 {
+				t.Fatalf("flipped popup out of bounds at %dx%d: %+v", size[0], size[1], sinceRight)
+			}
+			if size[0] == windowWidth && sinceRight.X >= rightX {
+				t.Fatalf("popup should flip left of right crosshair at 1040x700: sinceRight=%+v rightX=%v", sinceRight, rightX)
+			}
+
+			// Dragging horizontally while popup is visible still pans candles (IgnoreInput pass-through).
+			startBefore, endBefore := d.candleZoom.bounds(len(slot.value.points))
+			view.Press(rightX, midY)
+			view.Move(rightX+80, midY)
+			view.Release(rightX+80, midY)
+			startAfter, endAfter := d.candleZoom.bounds(len(slot.value.points))
+			if startAfter >= startBefore && endAfter >= endBefore {
+				t.Fatalf("dragging with hover popup did not pan candles at %dx%d: before=[%d,%d] after=[%d,%d]", size[0], size[1], startBefore, endBefore, startAfter, endAfter)
+			}
+
+			// Opening indicator popover suppresses hover popup; turning off MACD removes MACD rows on next hover.
+			if err := view.Click("指标"); err != nil {
+				t.Fatalf("open indicator popover: %v", err)
+			}
+			if view.HasText("至今涨幅") {
+				t.Fatalf("hover popup must hide while indicator popover is open at %dx%d", size[0], size[1])
+			}
+			clickIndicatorCheckbox(t, view, "MACD")
+			view.Key(0, ui.KeyEscape)
+			view.Move(rightX, midY)
+			if !view.HasText("至今涨幅") || view.HasText("DIF") || view.HasText("DEA") {
+				t.Fatalf("disabled MACD should disappear from hover popup at %dx%d: texts=%q", size[0], size[1], view.Texts())
+			}
+
+			// Moving pointer away hides popup.
+			view.Move(0, 0)
+			if view.HasText("至今涨幅") {
+				t.Fatalf("hover popup should hide after pointer leaves plot at %dx%d", size[0], size[1])
+			}
+
+			// Keyboard navigation shows popup; Escape clears cursor and hides popup.
+			view.ClickAt(rightX, midY)
+			view.Move(0, 0)
+			view.Key(0, ui.KeyLeft)
+			if d.cursor < 0 || !view.HasText("至今涨幅") {
+				t.Fatalf("keyboard cursor should show popup at %dx%d: cursor=%d", size[0], size[1], d.cursor)
+			}
+			view.Key(0, ui.KeyEscape)
+			if d.cursor != -1 || view.HasText("至今涨幅") {
+				t.Fatalf("Escape should clear keyboard cursor and hide popup at %dx%d: cursor=%d", size[0], size[1], d.cursor)
+			}
+
+			// Intraday hover shows intraday popup fields.
+			d.period = intradayChart
+			view.Frame()
+			intraPlot, ok := view.AccessByRole(ui.RoleImage, "分时图")
+			if !ok {
+				t.Fatalf("intraday chart not found at %dx%d", size[0], size[1])
+			}
+			view.Move(intraPlot.Bounds.X+intraPlot.Bounds.W*0.5, intraPlot.Bounds.Y+intraPlot.Bounds.H*0.5)
+			if !view.HasText("价格") || !view.HasText("均价") || !view.HasText("涨跌幅") {
+				t.Fatalf("intraday hover popup missing expected fields at %dx%d: texts=%q", size[0], size[1], view.Texts())
+			}
+			view.Move(0, 0)
+
+			// History replay dialog chart also shows hover popup above modal.
+			d.replayOpen = true
+			d.replayDate = "2026-11-24"
+			d.replay = marketRead[market.HistoryIntraday]{
+				at: now,
+				value: market.HistoryIntraday{
+					Date:          "2026-11-24",
+					PreviousClose: 78_300,
+					Points: []market.HistoryIntradayPoint{
+						{At: now.Add(-time.Minute), Price: 78_400, Average: 78_350, Volume: 12000, Amount: 94080},
+						{At: now, Price: 78_900, Average: 78_600, Volume: 18000, Amount: 142020},
+					},
+				},
+			}
+			view.Frame()
+			replayPlot, ok := view.AccessByRole(ui.RoleImage, "历史分时图 2026-11-24")
+			if !ok {
+				t.Fatalf("history replay chart not found at %dx%d", size[0], size[1])
+			}
+			view.Move(replayPlot.Bounds.X+replayPlot.Bounds.W*0.5, replayPlot.Bounds.Y+replayPlot.Bounds.H*0.5)
+			if !view.HasText("价格") || !view.HasText("均价") || !view.HasText("涨跌幅") {
+				t.Fatalf("history replay hover popup missing fields at %dx%d: texts=%q", size[0], size[1], view.Texts())
+			}
+			d.replayOpen = false
+			view.Move(0, 0)
+
+			// Analysis seriesPlot (资金分析 -> 近20日主力净流入) also shows hover popup inside bounds.
+			d.tab = flowSection
+			view.Frame()
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 260)
+			}
+			fundPlot, ok := view.AccessByRole(ui.RoleImage, "近20日主力净流入与股价图")
+			if !ok {
+				t.Fatalf("fund daily seriesPlot not found at %dx%d", size[0], size[1])
+			}
+			view.Move(fundPlot.Bounds.X+fundPlot.Bounds.W*0.75, fundPlot.Bounds.Y+fundPlot.Bounds.H*0.5)
+			dateRect, ok := view.Find("2026-11-30")
+			if !ok || dateRect.X < 0 || dateRect.Y < 0 || dateRect.X+dateRect.W > w+1 || dateRect.Y+dateRect.H > h+1 {
+				t.Fatalf("seriesPlot hover popup missing or out of bounds at %dx%d: %+v texts=%q", size[0], size[1], dateRect, view.Texts())
+			}
+		})
 	}
 }

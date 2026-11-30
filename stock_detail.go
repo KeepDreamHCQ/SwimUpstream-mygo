@@ -43,6 +43,7 @@ type stockDetail struct {
 	plateAll     bool
 	flows        marketRead[[]market.Flow]
 	fund         marketRead[market.FundAnalysis]
+	dailyFlow    marketRead[[]market.FundDailyPoint]
 	fundChartCur [3]int
 	report       marketRead[*market.Report]
 	overview     marketRead[market.OverviewData]
@@ -81,6 +82,9 @@ type stockDetail struct {
 	oneMinute          marketRead[chartData]
 	candleZoom         candleZoom
 	cursor             int
+	showSHIndex        bool
+	showMainFlow       bool
+	indicatorMenuOpen  bool
 	orderBookCollapsed bool
 	orderBookMode      int // 0=volume, 1=amount
 
@@ -175,6 +179,12 @@ func (a *app) loadStockHeader(d *stockDetail, raw bool) {
 func (a *app) refreshStockRealtime(d *stockDetail, raw bool) {
 	withMinutes := d.tab == trendSection && d.period == intradayChart
 	a.loadStockQuote(d, true, withMinutes, raw)
+	if withMinutes && d.showSHIndex {
+		a.loadShanghaiIndex(intradayChart, true)
+	}
+	if withMinutes && d.showMainFlow {
+		a.loadMainFlow(d, true)
+	}
 }
 
 func (a *app) loadQuoteMeta(d *stockDetail, force bool) {
@@ -319,13 +329,45 @@ func (a *app) loadPlate(d *stockDetail, force bool) {
 }
 
 func (a *app) loadFund(d *stockDetail, force bool) {
+	a.loadFundWithTTL(d, force, shortSeriesCacheTTL)
+}
+
+func (a *app) loadFundWithTTL(d *stockDetail, force bool, ttl time.Duration) {
 	stock := d.stock
-	stale := force || !sessionFresh(stock.Code, d.fund.at, time.Now(), shortSeriesCacheTTL, sessionCacheMaxAge)
+	stale := force || !sessionFresh(stock.Code, d.fund.at, time.Now(), ttl, sessionCacheMaxAge)
 	readSection(a, d.scope, &d.fund, stale, func(ctx context.Context) (market.FundAnalysis, error) {
 		return a.data.FundAnalysis(ctx, stock)
 	}, func(fund market.FundAnalysis, at time.Time) {
 		a.detailCache.saveFund(stock.Code, fund, at)
 	})
+}
+
+func (a *app) loadDailyFlow(d *stockDetail, force bool) {
+	stock := d.stock
+	intradayTTL, maxAge := chartCachePolicy(dayChart)
+	stale := force || !sessionFresh(stock.Code, d.dailyFlow.at, time.Now(), intradayTTL, maxAge)
+	readSection(a, d.scope, &d.dailyFlow, stale, func(ctx context.Context) ([]market.FundDailyPoint, error) {
+		return a.data.DailyMainFlow(ctx, stock)
+	}, func(rows []market.FundDailyPoint, at time.Time) {
+		a.detailCache.saveDailyFlow(stock.Code, rows, at)
+	})
+}
+
+func (a *app) loadMainFlow(d *stockDetail, force bool) {
+	if !supportsMainFlowPeriod(d.period) {
+		return
+	}
+	if d.period == intradayChart {
+		if d.stock.Exchange == "HK" {
+			return
+		}
+		a.loadFundWithTTL(d, force, intradayCacheTTL)
+		return
+	}
+	a.loadDailyFlow(d, force)
+	if d.stock.Exchange != "HK" {
+		a.loadFund(d, force)
+	}
 }
 
 func (a *app) loadBillboardSection(d *stockDetail, force bool) {
@@ -525,6 +567,12 @@ func (a *app) loadStockSection(d *stockDetail, force bool) {
 	code := d.stock.Code
 	switch d.tab {
 	case trendSection:
+		if d.showSHIndex {
+			a.loadShanghaiIndex(d.period, force)
+		}
+		if d.showMainFlow {
+			a.loadMainFlow(d, force)
+		}
 		if d.period == intradayChart {
 			stale := force || len(d.quote.value.Minutes) == 0 && !sessionFresh(code, d.intraday.at, now, intradayCacheTTL, sessionCacheMaxAge)
 			a.loadStockQuote(d, stale, true, false)
@@ -897,10 +945,14 @@ func (a *app) stockToolbar(c *ui.Context, d *stockDetail, back func()) {
 func stockTabs(c *ui.Context, name string, selected *int, labels []string, padding float32, changed func()) {
 	tabs := ui.TabsBase(c, selected, len(labels))
 	t := c.Theme()
-	tabs.List.Label(name).MaxWidthPercent(100).Wrap().Gap(spaceXS).Children(func() {
+	// Use per-tab right margin instead of GapX so MyGo's intrinsic width and wrap check sum identically in float32.
+	tabs.List.Label(name).MaxWidthPercent(100).Wrap().GapY(spaceXS).Children(func() {
 		for i, label := range labels {
 			tab := tabs.Tab(i).Label(label).MinHeight(fieldHeight).Padding(0, padding).
 				AlignItems(ui.Center).Justify(ui.Center).Radius(pillRadius)
+			if i < len(labels)-1 {
+				tab.Margin(0, spaceXS, 0, 0)
+			}
 			color := t.TextMuted
 			if i == *selected {
 				tab.Background(t.Accent)
@@ -999,7 +1051,7 @@ func (a *app) stockQuoteView(c *ui.Context, d *stockDetail) {
 		}
 		metrics := []stockMetric{
 			{"今开", price(summary.open, false)}, {"昨收", price(summary.previous, false)},
-			{"最高", price(summary.high, false)}, {"最低", price(summary.low, false)},
+			{"最高", priceWithPercent(summary.high, summary.previous, precision)}, {"最低", priceWithPercent(summary.low, summary.previous, precision)},
 			{"成交量", compactQuote(summary.volume, "股")}, {"成交额", compactQuote(summary.amount, currency)},
 			{"换手率", scalar(summary.turnover, "%", false)}, {"振幅", scalar(amplitude, "%", false)},
 		}
@@ -1044,8 +1096,8 @@ func quoteMetrics(c *ui.Context, metrics []stockMetric) {
 			for _, metric := range metrics[row:min(row+4, len(metrics))] {
 				ui.Row(c).Grow(1).Basis(0).MinWidth(0).AlignItems(ui.Center).Justify(ui.SpaceBetween).
 					Gap(spaceXS).Children(func() {
-					statusLabel(c, metric.label).SingleLine()
-					ui.Text(c, metric.value).FontWeight(600).FontFeatures("tnum").SingleLine().Ellipsis("…").Tooltip(metric.value)
+					statusLabel(c, metric.label).SingleLine().Shrink(0)
+					ui.Text(c, metric.value).MinWidth(0).FontWeight(600).FontFeatures("tnum").SingleLine().Ellipsis("…").Tooltip(metric.value)
 				})
 			}
 		})
@@ -1066,6 +1118,15 @@ func scalarPrecision(value *float64, unit string, signed bool, digits int) strin
 		return fmt.Sprintf("%+.*f%s", digits, valueRounded, unit)
 	}
 	return fmt.Sprintf("%.*f%s", digits, valueRounded, unit)
+}
+
+func priceWithPercent(value, previous *float64, digits int) string {
+	text := scalarPrecision(value, "", false, digits)
+	if value == nil || previous == nil || *previous <= 0 {
+		return text
+	}
+	pct := (*value - *previous) / *previous * 100
+	return text + "(" + scalar(&pct, "%", true) + ")"
 }
 
 func compactQuote(value *float64, unit string) string {

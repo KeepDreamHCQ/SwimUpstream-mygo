@@ -127,10 +127,15 @@ func (a *app) overviewBasicTab(c *ui.Context, d *stockDetail, ov market.Overview
 			pts := make([]seriesPoint, len(chronological))
 			for i, p := range chronological {
 				pts[i] = seriesPoint{
-					Label:     p.Label,
-					Primary:   p.RevenueGrowth,
-					Secondary: p.ProfitGrowth,
-					Detail:    fmt.Sprintf("%s  营收同比 %s  净利同比 %s", p.Label, scalar(p.RevenueGrowth, "%", true), scalar(p.ProfitGrowth, "%", true)),
+					Label:      p.Label,
+					Primary:    p.RevenueGrowth,
+					Secondary:  p.ProfitGrowth,
+					Detail:     fmt.Sprintf("%s  营收同比 %s  净利同比 %s", p.Label, scalar(p.RevenueGrowth, "%", true), scalar(p.ProfitGrowth, "%", true)),
+					PopupTitle: p.Label,
+					PopupRows: []chartPopupRow{
+						{label: "营收同比", value: scalar(p.RevenueGrowth, "%", true), valueColor: numberColor(c, p.RevenueGrowth), dotColor: chartPriceLine, boldValue: true},
+						{label: "净利同比", value: scalar(p.ProfitGrowth, "%", true), valueColor: numberColor(c, p.ProfitGrowth), dotColor: gainColor, boldValue: true},
+					},
 				}
 			}
 			a.seriesPlot(c, &d.overviewChartCur[0], seriesPlotSpec{
@@ -373,10 +378,15 @@ func (a *app) overviewFinanceTab(c *ui.Context, d *stockDetail, ov market.Overvi
 					}
 				}
 				pts[i] = seriesPoint{
-					Label:     p.Label,
-					Primary:   val,
-					Secondary: grow,
-					Detail:    fmt.Sprintf("%s  %s %s  同比 %s", p.Label, curSpec.label, valText, scalar(grow, "%", true)),
+					Label:      p.Label,
+					Primary:    val,
+					Secondary:  grow,
+					Detail:     fmt.Sprintf("%s  %s %s  同比 %s", p.Label, curSpec.label, valText, scalar(grow, "%", true)),
+					PopupTitle: p.Label,
+					PopupRows: []chartPopupRow{
+						{label: curSpec.label, value: valText, dotColor: chartPriceLine, boldValue: true},
+						{label: "同比", value: scalar(grow, "%", true), valueColor: numberColor(c, grow), dotColor: chartMAColors[0]},
+					},
 				}
 			}
 			a.seriesPlot(c, &d.overviewChartCur[1], seriesPlotSpec{
@@ -402,10 +412,15 @@ func (a *app) overviewFinanceTab(c *ui.Context, d *stockDetail, ov market.Overvi
 			pts := make([]seriesPoint, len(chronological))
 			for i, p := range chronological {
 				pts[i] = seriesPoint{
-					Label:     p.Label,
-					Primary:   p.ROE,
-					Secondary: p.NetMargin,
-					Detail:    fmt.Sprintf("%s  ROE %s  净利率 %s", p.Label, scalar(p.ROE, "%", false), scalar(p.NetMargin, "%", false)),
+					Label:      p.Label,
+					Primary:    p.ROE,
+					Secondary:  p.NetMargin,
+					Detail:     fmt.Sprintf("%s  ROE %s  净利率 %s", p.Label, scalar(p.ROE, "%", false), scalar(p.NetMargin, "%", false)),
+					PopupTitle: p.Label,
+					PopupRows: []chartPopupRow{
+						{label: "ROE", value: scalar(p.ROE, "%", false), dotColor: chartPriceLine, boldValue: true},
+						{label: "净利率", value: scalar(p.NetMargin, "%", false), dotColor: chartMAColors[0]},
+					},
 				}
 			}
 			a.seriesPlot(c, &d.overviewChartCur[2], seriesPlotSpec{
@@ -472,10 +487,15 @@ func (a *app) overviewHoldersTab(c *ui.Context, d *stockDetail, ov market.Overvi
 					lbl = lbl[5:]
 				}
 				pts[i] = seriesPoint{
-					Label:     lbl,
-					Primary:   pt.Count,
-					Secondary: pt.AvgCapValue,
-					Detail:    fmt.Sprintf("%s  股东户数 %s  户均市值 %s", pt.Date, pt.CountText, dashBlank(pt.AvgCapText)),
+					Label:      lbl,
+					Primary:    pt.Count,
+					Secondary:  pt.AvgCapValue,
+					Detail:     fmt.Sprintf("%s  股东户数 %s  户均市值 %s", pt.Date, pt.CountText, dashBlank(pt.AvgCapText)),
+					PopupTitle: pt.Date,
+					PopupRows: []chartPopupRow{
+						{label: "股东户数", value: dashBlank(pt.CountText), dotColor: chartPriceLine, boldValue: true},
+						{label: "户均市值", value: dashBlank(pt.AvgCapText), dotColor: chartBandColor},
+					},
 				}
 			}
 			a.seriesPlot(c, &d.overviewChartCur[3], seriesPlotSpec{

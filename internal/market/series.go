@@ -192,13 +192,33 @@ func (d Data) finShareSeries(ctx context.Context, code string, period Period, ad
 }
 
 func (d Data) eastmoneyMinuteSeries(ctx context.Context, stock Stock, start, end time.Time) ([]Bar, error) {
+	return d.eastmoneySeries(ctx, stock, OneMinute, start, end)
+}
+
+func (d Data) eastmoneySeries(ctx context.Context, stock Stock, period Period, start, end time.Time) ([]Bar, error) {
 	secid := eastmoneySecID(stock)
 	if secid == "" {
 		return nil, errSecurityNotFound
 	}
+	var klt, limit string
+	var isMinute bool
+	switch period {
+	case OneMinute:
+		klt, limit, isMinute = "1", "1200", true
+	case FiveMinutes:
+		klt, limit, isMinute = "5", "2500", true
+	case Day:
+		klt, limit = "101", "1000"
+	case Week:
+		klt, limit = "102", "1000"
+	case Month:
+		klt, limit = "103", "1000"
+	default:
+		return nil, errors.New("未知行情周期")
+	}
 	params := url.Values{
 		"secid":   {secid},
-		"klt":     {"1"},
+		"klt":     {klt},
 		"fqt":     {"0"},
 		"end":     {end.In(Beijing).Format("20060102")},
 		"iscca":   {"1"},
@@ -206,7 +226,7 @@ func (d Data) eastmoneyMinuteSeries(ctx context.Context, stock Stock, start, end
 		"fields2": {"f51,f52,f53,f54,f55,f56,f57,f59,f61"},
 		"ut":      {"f057cbcbce2a86e2866ab8877db1d059"},
 		"forcect": {"1"},
-		"lmt":     {"1000"},
+		"lmt":     {limit},
 	}
 	body, err := d.publicGetWithTimeout(ctx, detailReadTimeout, "东方财富", "https://push2his.eastmoney.com/api/qt/stock/kline/get?"+params.Encode(), "https://quote.eastmoney.com/")
 	if err != nil {
@@ -218,22 +238,37 @@ func (d Data) eastmoneyMinuteSeries(ctx context.Context, stock Stock, start, end
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil || resp.Data == nil {
-		return nil, errors.New("东方财富 1 分钟 K 线格式无效")
+		return nil, errors.New("东方财富 K 线格式无效")
 	}
 	shareFactor := 100.0
 	if stock.Exchange == "HK" {
 		shareFactor = 1.0
 	}
 	from := start.In(Beijing)
-	bars := make([]Bar, 0, len(resp.Data.Klines))
+	fromDay := from.Format(time.DateOnly)
+	throughDay := end.In(Beijing).Format(time.DateOnly)
+	byTime := make(map[time.Time]Bar, len(resp.Data.Klines))
 	for _, row := range resp.Data.Klines {
 		parts := strings.Split(row, ",")
 		if len(parts) < 7 {
 			continue
 		}
-		at, err := time.ParseInLocation("2006-01-02 15:04", parts[0], Beijing)
-		if err != nil || at.Before(from) {
-			continue
+		var at time.Time
+		if isMinute {
+			var parseErr error
+			at, parseErr = time.ParseInLocation("2006-01-02 15:04", parts[0], Beijing)
+			if parseErr != nil || at.Before(from) || at.Format(time.DateOnly) > throughDay {
+				continue
+			}
+		} else {
+			if parts[0] < fromDay || parts[0] > throughDay {
+				continue
+			}
+			var parseErr error
+			at, parseErr = time.ParseInLocation(time.DateOnly, parts[0], Beijing)
+			if parseErr != nil {
+				continue
+			}
 		}
 		open, closeP, high, low := finiteNumber(parts[1]), finiteNumber(parts[2]), finiteNumber(parts[3]), finiteNumber(parts[4])
 		if open == nil || closeP == nil || high == nil || low == nil || *low <= 0 || *low > min(*open, *closeP) || *high < max(*open, *closeP) {
@@ -248,11 +283,20 @@ func (d Data) eastmoneyMinuteSeries(ctx context.Context, stock Stock, start, end
 		if len(parts) > 8 {
 			bar.Turnover = quoteNumber(parts[8])
 		}
+		byTime[at] = bar
+	}
+	if len(byTime) == 0 {
+		return nil, errors.New("东方财富未返回有效 K 线")
+	}
+	bars := make([]Bar, 0, len(byTime))
+	for _, bar := range byTime {
 		bars = append(bars, bar)
 	}
-	if len(bars) == 0 {
-		return nil, errors.New("东方财富未返回有效 1 分钟 K 线")
-	}
 	slices.SortFunc(bars, func(a, b Bar) int { return a.At.Compare(b.At) })
+	if period == Day {
+		for i := 1; i < len(bars); i++ {
+			bars[i].PreviousClose = &bars[i-1].Close
+		}
+	}
 	return bars, nil
 }
