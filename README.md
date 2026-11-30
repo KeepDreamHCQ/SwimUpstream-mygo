@@ -2,6 +2,30 @@
 
 跨平台（macOS / Windows）A 股、港股与场内 ETF 桌面行情和持仓管理工具，采用原生桌面界面。
 
+## 界面预览
+
+> 以下界面截图均基于模拟示例数据渲染。
+
+### 多周期 K 线与叠加指标（日 K · MA · 上证指数 · 成交量 · MACD · 主力资金）
+
+![个股日 K 走势与叠加指标](screenshots/stock-chart.png)
+
+### 分时走势与五档盘口
+
+![分时走势与五档盘口](screenshots/stock-intraday.png)
+
+### 个股资金深度分析
+
+![个股资金深度分析](screenshots/stock-fund.png)
+
+### 持仓概览与盈亏核算
+
+![持仓概览与盈亏核算](screenshots/portfolio.png)
+
+### 菜单栏 / 系统托盘快速看盘面板
+
+<img src="screenshots/menu-bar.png" alt="菜单栏快速看盘面板" width="300" />
+
 ## 主要功能
 
 ### 行情浏览与搜索
