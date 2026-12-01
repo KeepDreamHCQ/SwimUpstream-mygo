@@ -186,10 +186,11 @@ func (a *app) settingsView(c *ui.Context) {
 }
 
 const (
-	statusBarLabel       = "状态栏图标"
-	statusBarIconLabel   = "原图标"
-	statusBarPricesLabel = "股票价格"
-	statusBarNoStock     = "不显示"
+	statusBarLabel        = "状态栏显示"
+	statusBarIconLabel    = "原图标"
+	statusBarPriceLabel   = "实时价格"
+	statusBarPercentLabel = "较昨收涨跌幅"
+	statusBarNoStock      = "不显示"
 )
 
 func (a *app) statusBarSettingsFields(c *ui.Context, busy bool) {
@@ -197,14 +198,15 @@ func (a *app) statusBarSettingsFields(c *ui.Context, busy bool) {
 	draft := &s.statusBar
 	ui.Field(c, statusBarLabel, func() {
 		ui.RadioGroup(c, func() {
-			icon := ui.Radio(c, &draft.ShowPrices, false, statusBarIconLabel).MinHeight(fieldHeight).Disabled(busy)
-			prices := ui.Radio(c, &draft.ShowPrices, true, statusBarPricesLabel).MinHeight(fieldHeight).Disabled(busy)
-			if icon.Changed() || prices.Changed() {
+			icon := ui.Radio(c, &draft.Mode, statusBarModeIcon, statusBarIconLabel).MinHeight(fieldHeight).Disabled(busy)
+			price := ui.Radio(c, &draft.Mode, statusBarModePrice, statusBarPriceLabel).MinHeight(fieldHeight).Disabled(busy)
+			percent := ui.Radio(c, &draft.Mode, statusBarModePercent, statusBarPercentLabel).MinHeight(fieldHeight).Disabled(busy)
+			if icon.Changed() || price.Changed() || percent.Changed() {
 				s.formError = ""
 			}
 		}).Row().Gap(spaceMD).Label(statusBarLabel)
 	})
-	if !draft.ShowPrices {
+	if !draft.showsQuotes() {
 		return
 	}
 	choices := a.statusBarStockChoices()

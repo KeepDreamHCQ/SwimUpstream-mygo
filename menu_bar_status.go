@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"encoding/json"
 	"errors"
 	"image"
 	"image/color"
@@ -26,25 +27,59 @@ import (
 
 const menuBarToolTip = "SwimUpstream 行情概览"
 
+type statusBarMode string
+
+const (
+	statusBarModeIcon    statusBarMode = ""
+	statusBarModePrice   statusBarMode = "price"
+	statusBarModePercent statusBarMode = "percent"
+)
+
 type statusBarSettings struct {
-	ShowPrices bool            `json:"show_prices,omitempty"`
-	Stocks     [2]market.Stock `json:"stocks,omitzero"`
+	Mode   statusBarMode   `json:"mode,omitempty"`
+	Stocks [2]market.Stock `json:"stocks,omitzero"`
+}
+
+func (s *statusBarSettings) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ShowPrices bool            `json:"show_prices"`
+		Mode       statusBarMode   `json:"mode"`
+		Stocks     [2]market.Stock `json:"stocks"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.Mode == "" && raw.ShowPrices {
+		raw.Mode = statusBarModePrice
+	}
+	*s = statusBarSettings{Mode: raw.Mode, Stocks: raw.Stocks}
+	return nil
+}
+
+func (s statusBarSettings) showsQuotes() bool {
+	return s.Mode == statusBarModePrice || s.Mode == statusBarModePercent
 }
 
 type statusBarBadge struct {
-	price string
+	text  string
 	dir   int8
+	arrow bool
 }
 
 type statusBarRender struct {
-	pricesMode bool
+	badgesMode bool
 	dark       bool
 	badges     [2]statusBarBadge
 }
 
 func (s statusBarSettings) validate() error {
+	switch s.Mode {
+	case statusBarModeIcon, statusBarModePrice, statusBarModePercent:
+	default:
+		return errors.New("状态栏显示方式无效，请重新选择")
+	}
 	first, second := s.Stocks[0].Code, s.Stocks[1].Code
-	if s.ShowPrices && first == "" && second == "" {
+	if s.showsQuotes() && first == "" && second == "" {
 		return errors.New("请选择至少一只股票")
 	}
 	if first != "" && first == second {
@@ -65,7 +100,7 @@ func (s statusBarSettings) validate() error {
 }
 
 func (s *statusBarSettings) activeStocks() []market.Stock {
-	if !s.ShowPrices {
+	if !s.showsQuotes() {
 		return nil
 	}
 	start, end := 0, len(s.Stocks)
@@ -95,19 +130,30 @@ func (m *menuBar) statusContent() ([2]statusBarBadge, string) {
 	var badges [2]statusBarBadge
 	var tip strings.Builder
 	tip.WriteString(menuBarToolTip)
+	percentMode := m.status.Mode == statusBarModePercent
 	for i, stock := range m.status.activeStocks() {
 		instrument := stock.Instrument()
 		result := m.quotes[instrument]
 		latest := result.quote.Latest()
-		badges[i] = statusBarBadge{price: "—"}
+		badges[i] = statusBarBadge{text: "—"}
 		tip.WriteString("\n" + (tradeSecurity{instrument, stock.Name}).label())
 		if latest.Price > 0 {
 			price := priceText(portfolio.Yuan(latest.Price))
-			badges[i].price = price
+			if !percentMode {
+				badges[i].text = price
+			}
 			tip.WriteString(" · " + price)
 			if prev := result.quote.PreviousClose; prev > 0 {
-				badges[i].dir = int8(cmp.Compare(latest.Price, prev))
-				tip.WriteString("（" + percentText(big.NewRat(latest.Price-prev, prev), true) + "）")
+				dir := int8(cmp.Compare(latest.Price, prev))
+				change := percentText(big.NewRat(latest.Price-prev, prev), true)
+				badges[i].dir = dir
+				if percentMode {
+					badges[i].text = change
+					badges[i].arrow = dir != 0 && change == "0.00%"
+				} else {
+					badges[i].arrow = dir != 0
+				}
+				tip.WriteString("（" + change + "）")
 			}
 			tip.WriteString(" · " + latest.At.In(market.Beijing).Format(time.DateTime))
 		} else {
@@ -127,23 +173,23 @@ func (m *menuBar) updateStatusItem() {
 	badges, tip := m.statusContent()
 	// Windows notification area only supports square icons, so keep the template icon there and update its tooltip.
 	if runtime.GOOS == "darwin" {
-		next := statusBarRender{pricesMode: badges[0].price != "", badges: badges}
-		if next.pricesMode && (badges[0].dir == 0 || badges[1].price != "" && badges[1].dir == 0) {
+		next := statusBarRender{badgesMode: badges[0].text != "", badges: badges}
+		if next.badgesMode && (badges[0].dir == 0 || badges[1].text != "" && badges[1].dir == 0) {
 			next.dark = m.tray.Dark()
 		}
 		if next != m.statusRender {
 			icon, template := menuBarIcon, true
-			if next.pricesMode {
+			if next.badgesMode {
 				var err error
-				icon, err = statusBarPriceIcon(badges, next.dark)
+				icon, err = statusBarBadgeIcon(badges, next.dark)
 				if err != nil {
-					log.Printf("无法生成状态栏价格图标 · %v", err)
+					log.Printf("无法生成状态栏行情图标 · %v", err)
 					return
 				}
 				template = false
 			}
 			if err := m.tray.SetIcon(icon, template); err != nil {
-				log.Printf("无法更新状态栏价格 · %v", err)
+				log.Printf("无法更新状态栏行情 · %v", err)
 				return
 			}
 			m.statusRender = next
@@ -174,11 +220,11 @@ var toolbarMenuBarBitmap = sync.OnceValue(func() *ui.Bitmap {
 func (a *app) toolbarStatusEntry(c *ui.Context) {
 	t := c.Theme()
 	badges, tip := a.menuBar.statusContent()
-	pricesMode := badges[0].price != ""
+	badgesMode := badges[0].text != ""
 	btn := ui.Row(c.Key("toolbar-status")).Role(ui.RoleButton).Label(toolbarStatusLabel).Tooltip(tip).
 		Focusable().FocusRing(true).Cursor(ui.CursorPointer).AlignItems(ui.Center).Shrink(0)
 	pressed, hovered := btn.Pressed(), btn.Hovered()
-	if !pricesMode {
+	if !badgesMode {
 		bg := t.Surface
 		if pressed {
 			bg = t.SurfacePressed
@@ -202,13 +248,13 @@ func (a *app) toolbarStatusEntry(c *ui.Context) {
 		white := ui.RGB(0xFF, 0xFF, 0xFF)
 		btn.Height(24).Padding(2, 3).Gap(6).Radius(8).Children(func() {
 			for _, badge := range badges {
-				if badge.price == "" {
+				if badge.text == "" {
 					continue
 				}
 				fill := statusBarFill(badge.dir, true)
 				ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(6).AlignItems(ui.Center).
 					Background(ui.RGB(fill.R, fill.G, fill.B)).Children(func() {
-					if badge.dir != 0 {
+					if badge.arrow && badge.dir != 0 {
 						dir := badge.dir
 						ui.Box(c).Size(7, 5).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
 							var path ui.Path
@@ -220,7 +266,7 @@ func (a *app) toolbarStatusEntry(c *ui.Context) {
 							p.FillPath(&path, white)
 						})
 					}
-					ui.Text(c, badge.price).FontSize(metaSize).Bold().SingleLine().
+					ui.Text(c, badge.text).FontSize(metaSize).Bold().SingleLine().
 						FontFeatures("tnum").TextColor(white)
 				})
 			}
@@ -248,7 +294,7 @@ func statusBarFill(dir int8, dark bool) color.RGBA {
 	}
 }
 
-func statusBarPriceIcon(badges [2]statusBarBadge, dark bool) ([]byte, error) {
+func statusBarBadgeIcon(badges [2]statusBarBadge, dark bool) ([]byte, error) {
 	// MyGo renders tray icons at 18 pt, so draw horizontal pills at 2x for Retina.
 	const (
 		height       = 36
@@ -264,7 +310,7 @@ func statusBarPriceIcon(badges [2]statusBarBadge, dark bool) ([]byte, error) {
 		fontSize     = 25.0
 	)
 	count := 1
-	if badges[1].price != "" {
+	if badges[1].text != "" {
 		count = 2
 	}
 	typeface, err := statusBarFont()
@@ -284,10 +330,10 @@ func statusBarPriceIcon(badges [2]statusBarBadge, dark bool) ([]byte, error) {
 	)
 	width := 0
 	for i, badge := range badges[:count] {
-		b, _ := font.BoundString(face, badge.price)
+		b, _ := font.BoundString(face, badge.text)
 		bounds[i] = b
 		cw := (b.Max.X - b.Min.X).Ceil()
-		if badge.dir != 0 {
+		if badge.arrow && badge.dir != 0 {
 			cw += triWidth + triGap
 		}
 		contentWidth[i] = cw
@@ -307,7 +353,7 @@ func statusBarPriceIcon(badges [2]statusBarBadge, dark bool) ([]byte, error) {
 		drawRoundedPill(canvas, x0, pillTop, x0+pw, pillBottom, pillRadius, statusBarFill(badge.dir, dark))
 		contentX := x0 + (pw-contentWidth[i])/2
 		textLeft := contentX
-		if badge.dir != 0 {
+		if badge.arrow && badge.dir != 0 {
 			drawDirectionTriangle(canvas, contentX, (height-triHeight)/2, triWidth, triHeight, badge.dir)
 			textLeft += triWidth + triGap
 		}
@@ -316,7 +362,7 @@ func statusBarPriceIcon(badges [2]statusBarBadge, dark bool) ([]byte, error) {
 			X: fixed.I(textLeft) - b.Min.X,
 			Y: (fixed.I(height) - b.Min.Y - b.Max.Y) / 2,
 		}
-		drawer.DrawString(badge.price)
+		drawer.DrawString(badge.text)
 		x0 += pw + pillGap
 	}
 
