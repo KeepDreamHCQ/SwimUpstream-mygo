@@ -1109,15 +1109,15 @@ func TestHoldingsAndFavoritesContextMenus(t *testing.T) {
 	}
 	a.market.watchError = nil
 
-	// Favorites list: right-click menu offers 新增成交 and 提醒; both open modals in place at both window sizes.
+	// Favorites list: right-click menu offers 新增成交, 提醒, and 删除; trade and alert modals open in place at both window sizes.
 	click("自选")
 	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
 		view.SetSize(size[0], size[1])
 		if err := view.RightClick(fav.Name); err != nil {
 			t.Fatalf("right click favorite %s at %v: %v", fav.Name, size, err)
 		}
-		if got := view.Menu(); !slices.Equal(got, []string{"新增成交", "提醒"}) {
-			t.Fatalf("favorites menu at %v = %v, want [新增成交 提醒]", size, got)
+		if got := view.Menu(); !slices.Equal(got, []string{"新增成交", "提醒", "删除"}) {
+			t.Fatalf("favorites menu at %v = %v, want [新增成交 提醒 删除]", size, got)
 		}
 		if err := view.ChooseMenuItem("提醒"); err != nil {
 			t.Fatal(err)
@@ -1204,6 +1204,80 @@ func TestHoldingsAndFavoritesContextMenus(t *testing.T) {
 			len(trades) != before+1 || trades[len(trades)-1].Instrument != tc.instrument {
 			t.Fatalf("favorite trade save for %s failed: tab=%d editing=%v trades=%+v texts=%q",
 				tc.target, a.tab, a.portfolio.editing, trades, view.Texts())
+		}
+	}
+
+	// Favorites right-click 删除 removes the stock immediately, preserves alerts, prunes unpinned quotes, and surfaces errors.
+	a.menuBar.status = statusBarSettings{Mode: statusBarModePrice, Stocks: [2]market.Stock{etf}}
+	a.menuBar.quotes = map[market.Instrument]quoteResult{
+		fav.Instrument(): {quote: market.Quote{PreviousClose: 100_000, Last: market.MinuteQuote{Price: 105_000, At: now}}},
+		etf.Instrument(): {quote: market.Quote{PreviousClose: 8_000, Last: market.MinuteQuote{Price: 8_200, At: now}}},
+	}
+	view.SetSize(minWindowWidth, minWindowHeight)
+	if err := view.RightClick(fav.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.ChooseMenuItem("删除"); err != nil {
+		t.Fatal(err)
+	}
+	favEntry = watch.Entry(fav.Code)
+	if view.HasText(fav.Name) || !view.HasText("已移出自选") || !view.HasText("2 只股票") ||
+		favEntry.Favorite || favEntry.Rules[market.AlertAbove].Target != 123_000 || favEntry.OpenRules[market.AlertBelow].Target != 35_000 {
+		t.Fatalf("favorite delete failed or lost alerts: entry=%+v texts=%q", favEntry, view.Texts())
+	}
+	if _, ok := a.menuBar.quotes[fav.Instrument()]; ok {
+		t.Fatalf("deleted unpinned favorite quote should be pruned: %+v", a.menuBar.quotes)
+	}
+
+	view.SetSize(windowWidth, windowHeight)
+	if err := view.RightClick(etf.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.ChooseMenuItem("删除"); err != nil {
+		t.Fatal(err)
+	}
+	if view.HasText(etf.Name) || watch.Entry(etf.Code).Stock.Code != "" {
+		t.Fatalf("alertless favorite should be removed completely: entry=%+v texts=%q", watch.Entry(etf.Code), view.Texts())
+	}
+	if _, ok := a.menuBar.quotes[etf.Instrument()]; !ok {
+		t.Fatalf("status-bar pinned quote should remain after favorite delete: %+v", a.menuBar.quotes)
+	}
+
+	// Simulate persistence failure and recovery, then delete the last favorite to reach empty state.
+	if err := watch.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.RightClick(hkd.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.ChooseMenuItem("删除"); err != nil {
+		t.Fatal(err)
+	}
+	if !view.HasText("自选文件已关闭") || !view.HasText(hkd.Name) {
+		t.Fatalf("failed favorite delete should show error and keep row: %q", view.Texts())
+	}
+	reopened, err := market.OpenWatch(filepath.Join(dir, "watch.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if !slices.Equal(reopened.Favorites(), []market.Stock{hkd}) {
+		t.Fatalf("reopened favorites = %+v, want [%+v]", reopened.Favorites(), hkd)
+	}
+	a.market.watch = reopened
+	a.favorites.selected = 0
+	view.Frame()
+	if err := view.RightClick(hkd.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.ChooseMenuItem("删除"); err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		view.SetSize(size[0], size[1])
+		view.Frame()
+		if !view.HasText("暂无自选股票") || view.HasText("自选文件已关闭") || a.favorites.selected != -1 {
+			t.Fatalf("empty favorites state at %v failed: selected=%d texts=%q", size, a.favorites.selected, view.Texts())
 		}
 	}
 }

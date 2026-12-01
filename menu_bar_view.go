@@ -231,6 +231,7 @@ func (a *app) menuBarPositions(c *ui.Context, rows []portfolio.Row) {
 			func() { a.openHoldingFromMenuBar(row) },
 			func() { a.openTradeFromMenuBar(row.Instrument, row.Name) },
 			func() { a.openHoldingAlertFromMenuBar(row) },
+			nil,
 		)
 	})
 }
@@ -240,6 +241,9 @@ func (a *app) menuBarFavorites(c *ui.Context, rows []market.Stock) {
 	if p.watchError != nil {
 		menuBarError(c, p.watchError.Error())
 		return
+	}
+	if m.favoriteError != nil {
+		menuBarError(c, m.favoriteError.Error())
 	}
 	if m.refreshing {
 		statusLabel(c, "正在更新自选行情…")
@@ -298,6 +302,7 @@ func (a *app) menuBarFavorites(c *ui.Context, rows []market.Stock) {
 			func() { a.openFavoriteFromMenuBar(stock, i) },
 			func() { a.openTradeFromMenuBar(stock.Instrument(), stock.Name) },
 			func() { a.openFavoriteAlertFromMenuBar(stock, i) },
+			func() { a.removeFavoriteFromMenuBar(stock) },
 		)
 	})
 }
@@ -400,7 +405,7 @@ type menuBarMetric struct {
 	hint  string
 }
 
-func menuBarStockRow(c *ui.Context, key any, name, code string, price, change, subPrice, open menuBarMetric, onOpen, onTrade, onAlert func()) {
+func menuBarStockRow(c *ui.Context, key any, name, code string, price, change, subPrice, open menuBarMetric, onOpen, onTrade, onAlert, onDelete func()) {
 	t := c.Theme()
 	row := ui.Column(c).Key(key).FillWidth().Role(ui.RoleListItem).
 		Focusable().FocusRing(true).Cursor(ui.CursorPointer).Padding(spaceSM, 10).Gap(3)
@@ -439,6 +444,9 @@ func menuBarStockRow(c *ui.Context, key any, name, code string, price, change, s
 		}
 		if m.Item("提醒").Chosen() {
 			onAlert()
+		}
+		if onDelete != nil && m.Item("删除").Chosen() {
+			onDelete()
 		}
 	})
 	if row.Clicked() {

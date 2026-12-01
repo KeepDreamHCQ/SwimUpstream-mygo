@@ -601,17 +601,18 @@ func TestMenuBarNavigationAndContextMenu(t *testing.T) {
 		}
 	}
 
-	// Right-clicking holdings (ETF & HKD) and favorites opens context menu with 新增成交 and 提醒.
+	// Right-clicking holdings (ETF & HKD) offers 新增成交 and 提醒; favorites also offer 删除.
 	for _, tc := range []struct {
 		currency   string
 		target     string
 		instrument market.Instrument
 		priceField string
 		isETF      bool
+		wantMenu   []string
 	}{
-		{"CNY", "证券ETF国泰", etf, "成交价（元）", true},
-		{"HKD", hkd.Name, hkd.Instrument(), "成交价（港元）", false},
-		{"CNY", fav.Name, fav.Instrument(), "成交价（元）", false},
+		{"CNY", "证券ETF国泰", etf, "成交价（元）", true, []string{"新增成交", "提醒"}},
+		{"HKD", hkd.Name, hkd.Instrument(), "成交价（港元）", false, []string{"新增成交", "提醒"}},
+		{"CNY", fav.Name, fav.Instrument(), "成交价（元）", false, []string{"新增成交", "提醒", "删除"}},
 	} {
 		if a.portfolio.currency != tc.currency {
 			for _, label := range []string{a.portfolio.currency, tc.currency} {
@@ -623,8 +624,8 @@ func TestMenuBarNavigationAndContextMenu(t *testing.T) {
 		if err := menu.RightClick(tc.target); err != nil {
 			t.Fatalf("right click %s: %v", tc.target, err)
 		}
-		if got := menu.Menu(); !slices.Equal(got, []string{"新增成交", "提醒"}) {
-			t.Fatalf("menu for %s = %v, want [新增成交 提醒]", tc.target, got)
+		if got := menu.Menu(); !slices.Equal(got, tc.wantMenu) {
+			t.Fatalf("menu for %s = %v, want %v", tc.target, got, tc.wantMenu)
 		}
 		if err := menu.ChooseMenuItem("新增成交"); err != nil {
 			t.Fatal(err)
@@ -651,6 +652,112 @@ func TestMenuBarNavigationAndContextMenu(t *testing.T) {
 		trades := a.portfolio.ledger.Trades()
 		if len(trades) != before+1 || trades[len(trades)-1].Instrument != tc.instrument {
 			t.Fatalf("saved trade for %s = %+v, want %+v", tc.target, trades[len(trades)-1], tc.instrument)
+		}
+	}
+}
+
+func TestMenuBarFavoriteDelete(t *testing.T) {
+	a := newMenuBarFixture(t)
+	now := time.Now().In(market.Beijing).Truncate(time.Minute)
+	cny := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+	favAlert := market.Stock{Code: "600000", Name: "浦发银行", Exchange: "SH"}
+	favPinned := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+
+	if err := a.portfolio.ledger.Upsert(portfolio.Trade{
+		Instrument: cny.Instrument(), Name: cny.Name, Side: portfolio.Buy,
+		At: now.AddDate(0, 0, -2), Quantity: 100, Price: 100_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.portfolio.quotes = map[market.Instrument]market.Quote{
+		cny.Instrument(): {PreviousClose: 100_000, Open: 101_000, Last: market.MinuteQuote{Price: 102_000, At: now}},
+	}
+	a.portfolio.revalue(now)
+	for _, entry := range []market.WatchEntry{
+		{Stock: favAlert, Favorite: true, Rules: [2]market.PriceAlert{{Target: 115_000}}},
+		{Stock: favPinned, Favorite: true},
+	} {
+		if err := a.market.watch.Update(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.menuBar.status = statusBarSettings{Mode: statusBarModePrice, Stocks: [2]market.Stock{favPinned}}
+	mergeMenuQuoteFixtures(&a.menuBar, []market.Instrument{favAlert.Instrument(), favPinned.Instrument()}, []quoteResult{
+		{quote: market.Quote{PreviousClose: 100_000, Open: 102_000, Last: market.MinuteQuote{Price: 105_000, At: now}}},
+		{quote: market.Quote{PreviousClose: 4_000_000, Open: 4_050_000, Last: market.MinuteQuote{Price: 4_100_000, At: now}}},
+	})
+
+	a.tab = marketTab
+	menu := ui.NewTester(a.menuBarView, menuBarWidth, menuBarMaxHeight)
+	main := ui.NewTester(a.view, windowWidth, windowHeight)
+
+	// Holdings in status bar do not show 删除; favorites do.
+	if err := menu.RightClick(cny.Name); err != nil {
+		t.Fatal(err)
+	}
+	if got := menu.Menu(); !slices.Equal(got, []string{"新增成交", "提醒"}) {
+		t.Fatalf("holding menu = %v, want [新增成交 提醒]", got)
+	}
+	if err := menu.RightClick(favAlert.Name); err != nil {
+		t.Fatal(err)
+	}
+	if got := menu.Menu(); !slices.Equal(got, []string{"新增成交", "提醒", "删除"}) {
+		t.Fatalf("favorite menu = %v, want [新增成交 提醒 删除]", got)
+	}
+	if err := menu.ChooseMenuItem("删除"); err != nil {
+		t.Fatal(err)
+	}
+	entry := a.market.watch.Entry(favAlert.Code)
+	if a.tab != marketTab || menu.HasText(favAlert.Name) || !menu.HasText("1 只") ||
+		entry.Favorite || entry.Rules[market.AlertAbove].Target != 115_000 {
+		t.Fatalf("menu bar favorite delete failed: tab=%d entry=%+v texts=%q", a.tab, entry, menu.Texts())
+	}
+	if _, ok := a.menuBar.quotes[favAlert.Instrument()]; ok {
+		t.Fatalf("unpinned deleted favorite quote should be pruned: %+v", a.menuBar.quotes)
+	}
+	a.tab = favoritesTab
+	main.Frame()
+	if main.HasText(favAlert.Name) || !main.HasText(favPinned.Name) {
+		t.Fatalf("main favorites list did not reflect menu bar delete: %q", main.Texts())
+	}
+
+	// Simulate persistence failure in status bar, verify inline error, then recover and delete the last favorite.
+	if err := a.market.watch.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := menu.RightClick(favPinned.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := menu.ChooseMenuItem("删除"); err != nil {
+		t.Fatal(err)
+	}
+	if !menu.HasText("自选文件已关闭") || !menu.HasText(favPinned.Name) {
+		t.Fatalf("failed menu bar delete should show error and keep item: %q", menu.Texts())
+	}
+	reopened, err := market.OpenWatch(filepath.Join(filepath.Dir(a.settings.path), "watch.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	a.market.watch = reopened
+	menu.Frame()
+	if err := menu.RightClick(favPinned.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := menu.ChooseMenuItem("删除"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := menu.AccessByRole(ui.RoleDisclosure, "自选"); ok || menu.HasText("自选文件已关闭") || !menu.HasText(cny.Name) {
+		t.Fatalf("deleting last favorite should hide 自选 section cleanly: %q", menu.Texts())
+	}
+	if _, ok := a.menuBar.quotes[favPinned.Instrument()]; !ok {
+		t.Fatalf("status-bar pinned quote should remain after menu bar delete: %+v", a.menuBar.quotes)
+	}
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		main.SetSize(size[0], size[1])
+		main.Frame()
+		if !main.HasText("暂无自选股票") {
+			t.Fatalf("main favorites view should show empty state at %v: %q", size, main.Texts())
 		}
 	}
 }

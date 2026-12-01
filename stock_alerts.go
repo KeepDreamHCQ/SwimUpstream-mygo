@@ -110,6 +110,28 @@ func (a *app) toggleFavorite(d *stockDetail) {
 	}
 }
 
+func (a *app) removeFavorite(stock market.Stock) error {
+	a.openWatch()
+	if a.market.watchError != nil {
+		return a.market.watchError
+	}
+	watch := a.market.watch
+	if watch == nil {
+		return nil
+	}
+	entry := watch.Entry(stock.Code)
+	if entry.Stock.Code == "" {
+		entry.Stock = stock
+	}
+	entry.Favorite = false
+	if err := watch.Update(entry); err != nil {
+		return err
+	}
+	a.pruneMenuBarQuotes()
+	a.invalidateQuoteViews()
+	return nil
+}
+
 func (a *app) openAlertEditor(stock market.Stock, editor *priceAlertEditor) error {
 	a.openWatch()
 	if a.market.watchError != nil {

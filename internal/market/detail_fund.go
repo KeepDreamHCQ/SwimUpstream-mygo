@@ -230,7 +230,6 @@ func (d Data) FundAnalysis(ctx context.Context, stock Stock) (FundAnalysis, erro
 			}
 		}
 
-		// Compute 3/5/10/20-day aggregates matching 爱盯盘.
 		sumTail := func(vals []float64, n int) *float64 {
 			if len(vals) == 0 {
 				return nil

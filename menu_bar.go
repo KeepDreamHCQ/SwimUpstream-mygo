@@ -33,6 +33,7 @@ type menuBar struct {
 	panelFromWindow bool
 	preferences     menuBarPreferences
 	preferenceError error
+	favoriteError   error
 	status          statusBarSettings
 	statusRender    statusBarRender
 	statusTip       string
@@ -260,6 +261,13 @@ func (a *app) openFavoriteAlertFromMenuBar(stock market.Stock, index int) {
 	}
 }
 
+func (a *app) removeFavoriteFromMenuBar(stock market.Stock) {
+	a.menuBar.favoriteError = a.removeFavorite(stock)
+	if a.menuBar.favoriteError == nil {
+		a.favorites.actionError = nil
+	}
+}
+
 func (a *app) menuBarFlyoutOptions(tray *mygo.Tray) mygo.FlyoutOptions {
 	// Non-popover flyout uses Tray.Bounds() (clicked display copy) instead of NSPopover anchoring to NSStatusItem's single window.
 	return mygo.FlyoutOptions{
@@ -314,6 +322,7 @@ func (m *menuBar) invalidate() {
 }
 
 func (a *app) refreshFavoritesAndPortfolio() {
+	a.menuBar.favoriteError = nil
 	a.openWatch()
 	a.refreshListQuotes(holdingQuotes | favoriteQuotes | statusBarQuotes)
 }

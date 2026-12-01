@@ -521,7 +521,9 @@ func (a *app) favoritesView(c *ui.Context) {
 		}
 		if len(rows) == 0 {
 			pageTitle(c, "自选")
+			p.selected = -1
 			p.returned = false
+			p.notice = ""
 			emptyPanel(c, "暂无自选股票")
 			return
 		}
@@ -536,16 +538,31 @@ func (a *app) favoritesView(c *ui.Context) {
 	})
 }
 
+func (a *app) removeFavoriteFromList(p *stockBrowser, stock market.Stock) {
+	p.notice = ""
+	p.actionError = a.removeFavorite(stock)
+	if p.actionError == nil {
+		a.menuBar.favoriteError = nil
+		p.notice = "已移出自选"
+	}
+}
+
 func (a *app) favoritesTable(c *ui.Context, p *stockBrowser, rows []market.Stock) {
 	if p.table.Selected == nil {
 		p.selected = -1
 		p.table.Selected = &p.selected
+	}
+	if p.selected >= len(rows) {
+		p.selected = len(rows) - 1
 	}
 	p.table.Key = func(i int) any { return rows[i].Code }
 	p.table.Label = func(i int) string { return rows[i].Title() + " " + rows[i].Code }
 	p.table.CellMenu = func(m *ui.Menu, i, _ int) {
 		stock := rows[i]
 		a.stockActionMenu(m, p, stock.Instrument(), stock.Name, stock)
+		if m.Item("删除").Chosen() {
+			a.removeFavoriteFromList(p, stock)
+		}
 	}
 	m := &a.menuBar
 	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(spaceSM).Children(func() {
