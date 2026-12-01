@@ -63,8 +63,8 @@
 
 前往 [GitHub Releases](https://github.com/KeepDreamHCQ/SwimUpstream-mygo/releases) 下载对应平台安装包：
 
-- **macOS（Apple Silicon / Intel 通用）**：下载 `swimupstream-1.0.1-macos-universal.dmg`，打开后将 `SwimUpstream.app` 拖入「应用程序」文件夹即可使用。
-- **Windows（64 位）**：下载 `swimupstream-1.0.1-windows-amd64.zip`，解压后运行 `SwimUpstream.exe`。
+- **macOS（Apple Silicon / Intel 通用）**：下载 `swimupstream-1.0.2-macos-universal.dmg`，打开后将 `SwimUpstream.app` 拖入「应用程序」文件夹即可使用。
+- **Windows（64 位）**：下载 `swimupstream-1.0.2-windows-amd64.zip`，解压后运行 `SwimUpstream.exe`。
 
 ## 本地开发与构建
 
