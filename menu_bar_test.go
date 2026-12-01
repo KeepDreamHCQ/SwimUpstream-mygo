@@ -528,6 +528,7 @@ func TestMenuBarNavigationAndContextMenu(t *testing.T) {
 
 	// Left-clicking a holding opens its detail in portfolioTab and returns to that selected row.
 	a.portfolio.sort = ui.SortOrder{Column: valueColumn, Descending: false}
+	menu.Frame()
 	if err := menu.Click(cny.Name); err != nil {
 		t.Fatal(err)
 	}

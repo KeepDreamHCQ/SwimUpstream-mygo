@@ -127,6 +127,7 @@ func (a *app) removeFavorite(stock market.Stock) error {
 	if err := watch.Update(entry); err != nil {
 		return err
 	}
+	a.pruneFavoriteCustomOrder(stock.Code)
 	a.pruneMenuBarQuotes()
 	a.invalidateQuoteViews()
 	return nil

@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"math/big"
-	"slices"
 	"strings"
 	"time"
 
@@ -28,17 +27,15 @@ func (a *app) menuBarView(c *ui.Context) {
 	if p.ledger != nil && p.ledgerError == "" {
 		p.followTradeDate(c)
 	}
+	now := time.Now().In(market.Beijing)
 	currencies := p.currencies()
 	var positions []portfolio.Row
 	if p.ledgerError == "" {
-		positions = slices.DeleteFunc(
-			p.positionRows(ui.SortOrder{Column: valueColumn, Descending: true}),
-			func(row portfolio.Row) bool { return row.Quantity <= 0 },
-		)
+		positions = a.sortedPositionRows(false)
 	}
 	var favorites []market.Stock
-	if watch := a.market.watch; watch != nil {
-		favorites = watch.Favorites()
+	if a.market.watchError == nil {
+		favorites = a.sortedFavorites(now)
 	}
 	showHoldings := len(positions) > 0 || p.ledgerError != ""
 	showFavorites := len(favorites) > 0 || a.market.watchError != nil
@@ -49,29 +46,45 @@ func (a *app) menuBarView(c *ui.Context) {
 				var holdings, watchlist ui.Element
 				if showHoldings {
 					var meta string
+					var trailing func()
 					if p.ledgerError == "" {
 						unit := "元"
 						if p.currency != "" {
 							unit = market.CurrencyUnit(p.currency)
 						}
 						meta = fmt.Sprintf("%d 只 · %s", len(positions), unit)
+						if m.preferences.HoldingsExpanded {
+							trailing = func() {
+								menuBarSortButton(c, "持仓排序", holdingSortOptions, a.holdingsSortOrder(), func(order ui.SortOrder) {
+									a.setHoldingsSort(order, positions, func(err error) { m.preferenceError = err })
+								})
+							}
+						}
 					}
-					holdings = menuBarSection(c.Key("menu-holdings"), "持仓", meta, &m.preferences.HoldingsExpanded, func() {
+					holdings = menuBarSection(c.Key("menu-holdings"), "持仓", meta, &m.preferences.HoldingsExpanded, trailing, func() {
 						a.menuBarPositions(c, positions)
 					})
 				}
 				if showFavorites {
 					var meta string
+					var trailing func()
 					if a.market.watchError == nil {
 						meta = fmt.Sprintf("%d 只", len(favorites))
+						if m.preferences.FavoritesExpanded {
+							trailing = func() {
+								menuBarSortButton(c, "自选排序", favoriteSortOptions, a.favoritesSortOrder(), func(order ui.SortOrder) {
+									a.setFavoritesSort(order, favorites, func(err error) { m.preferenceError = err })
+								})
+							}
+						}
 					}
-					watchlist = menuBarSection(c.Key("menu-favorites"), "自选", meta, &m.preferences.FavoritesExpanded, func() {
-						a.menuBarFavorites(c, favorites)
+					watchlist = menuBarSection(c.Key("menu-favorites"), "自选", meta, &m.preferences.FavoritesExpanded, trailing, func() {
+						a.menuBarFavorites(c, favorites, now)
 					})
 				}
 				if holdings.Changed() || watchlist.Changed() {
 					m.preferenceError = nil
-					if err := a.saveMenuBarPreferences(); err != nil {
+					if err := a.persistMenuBarPreferences(); err != nil {
 						m.preferenceError = fmt.Errorf("无法保存列表展开状态 · %w", err)
 					}
 				}
@@ -227,16 +240,25 @@ func (a *app) menuBarPositions(c *ui.Context, rows []portfolio.Row) {
 			}
 		}
 
-		menuBarStockRow(c, row.Instrument, p.instrumentName(row.Instrument, row.Name), code, current, change, cost, open,
+		rowEl := menuBarStockRow(c, row.Instrument, p.instrumentName(row.Instrument, row.Name), code, current, change, cost, open,
 			func() { a.openHoldingFromMenuBar(row) },
 			func() { a.openTradeFromMenuBar(row.Instrument, row.Name) },
 			func() { a.openHoldingAlertFromMenuBar(row) },
 			nil,
 		)
+		if len(rows) > 1 {
+			attachMenuBarRowDrag(rowEl, theme, i,
+				func(idx int) menuBarHoldingDrag { return menuBarHoldingDrag{index: idx} },
+				func(d menuBarHoldingDrag) int { return d.index },
+				func(from, to int) {
+					a.reorderHoldings(rows, []int{from}, to, func(err error) { a.menuBar.preferenceError = err })
+				},
+			)
+		}
 	})
 }
 
-func (a *app) menuBarFavorites(c *ui.Context, rows []market.Stock) {
+func (a *app) menuBarFavorites(c *ui.Context, rows []market.Stock, now time.Time) {
 	m, p := &a.menuBar, &a.market
 	if p.watchError != nil {
 		menuBarError(c, p.watchError.Error())
@@ -258,7 +280,6 @@ func (a *app) menuBarFavorites(c *ui.Context, rows []market.Stock) {
 			statusLabel(c, fmt.Sprintf("%d 只自选证券行情更新失败", failed)).TextColor(c.Theme().Warning)
 		}
 	}
-	now := time.Now()
 	theme := c.Theme()
 	menuBarList(c, "菜单栏自选明细", len(rows), func(i int) {
 		stock := rows[i]
@@ -298,12 +319,21 @@ func (a *app) menuBarFavorites(c *ui.Context, rows []market.Stock) {
 			}
 		}
 
-		menuBarStockRow(c, stock.Code, stock.Title(), code, current, change, menuBarMetric{}, open,
+		rowEl := menuBarStockRow(c, stock.Code, stock.Title(), code, current, change, menuBarMetric{}, open,
 			func() { a.openFavoriteFromMenuBar(stock, i) },
 			func() { a.openTradeFromMenuBar(stock.Instrument(), stock.Name) },
 			func() { a.openFavoriteAlertFromMenuBar(stock, i) },
 			func() { a.removeFavoriteFromMenuBar(stock) },
 		)
+		if len(rows) > 1 {
+			attachMenuBarRowDrag(rowEl, theme, i,
+				func(idx int) menuBarFavoriteDrag { return menuBarFavoriteDrag{index: idx} },
+				func(d menuBarFavoriteDrag) int { return d.index },
+				func(from, to int) {
+					a.reorderFavorites(rows, []int{from}, to, func(err error) { a.menuBar.preferenceError = err })
+				},
+			)
+		}
 	})
 }
 
@@ -355,28 +385,34 @@ func menuBarPrice(price *big.Rat, currency string) string {
 	return priceText(price)
 }
 
-func menuBarSection(c *ui.Context, title, meta string, open *bool, fn func()) ui.Element {
+func menuBarSection(c *ui.Context, title, meta string, open *bool, trailing func(), fn func()) ui.Element {
 	t := c.Theme()
+	var parts ui.CollapsibleParts
 	var trigger ui.Element
 	ui.Column(c).FillWidth().Gap(spaceXS).Children(func() {
-		parts := ui.CollapsibleBase(c, open)
-		trigger = parts.Trigger.FillWidth().Label(title).AlignItems(ui.Center).Justify(ui.SpaceBetween).
-			Padding(spaceXS, 6).Radius(t.Radius)
-		if trigger.Hovered() {
-			trigger.Background(t.SurfaceHover)
-		}
-		trigger.Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(spaceXS).Children(func() {
-				ui.Box(c).Size(14, 14).Shrink(0).Rotate(90 * parts.Progress()).Draw(func(p *ui.Painter, r ui.Rect) {
-					var path ui.Path
-					cx, cy := r.X+r.W/2, r.Y+r.H/2
-					path.MoveTo(cx-2, cy-4).LineTo(cx+2.5, cy).LineTo(cx-2, cy+4)
-					p.StrokePath(&path, 1.5, t.TextMuted)
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(spaceXS).Children(func() {
+			parts = ui.CollapsibleBase(c, open)
+			trigger = parts.Trigger.Grow(1).MinWidth(0).Label(title).AlignItems(ui.Center).
+				Justify(ui.SpaceBetween).Padding(spaceXS, 6).Radius(t.Radius)
+			if trigger.Hovered() {
+				trigger.Background(t.SurfaceHover)
+			}
+			trigger.Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(spaceXS).MinWidth(0).Children(func() {
+					ui.Box(c).Size(14, 14).Shrink(0).Rotate(90 * parts.Progress()).Draw(func(p *ui.Painter, r ui.Rect) {
+						var path ui.Path
+						cx, cy := r.X+r.W/2, r.Y+r.H/2
+						path.MoveTo(cx-2, cy-4).LineTo(cx+2.5, cy).LineTo(cx-2, cy+4)
+						p.StrokePath(&path, 1.5, t.TextMuted)
+					})
+					ui.Text(c, title).FontWeight(600).SingleLine()
+					if meta != "" {
+						ui.Text(c, meta).FontSize(11).TextColor(t.TextMuted).SingleLine().Ellipsis("…").FontFeatures("tnum")
+					}
 				})
-				ui.Text(c, title).FontWeight(600).SingleLine()
 			})
-			if meta != "" {
-				ui.Text(c, meta).FontSize(11).TextColor(t.TextMuted).SingleLine().FontFeatures("tnum")
+			if trailing != nil {
+				trailing()
 			}
 		})
 		if panel := parts.Panel(fn); panel.Valid() {
@@ -405,7 +441,7 @@ type menuBarMetric struct {
 	hint  string
 }
 
-func menuBarStockRow(c *ui.Context, key any, name, code string, price, change, subPrice, open menuBarMetric, onOpen, onTrade, onAlert, onDelete func()) {
+func menuBarStockRow(c *ui.Context, key any, name, code string, price, change, subPrice, open menuBarMetric, onOpen, onTrade, onAlert, onDelete func()) ui.Element {
 	t := c.Theme()
 	row := ui.Column(c).Key(key).FillWidth().Role(ui.RoleListItem).
 		Focusable().FocusRing(true).Cursor(ui.CursorPointer).Padding(spaceSM, 10).Gap(3)
@@ -451,6 +487,36 @@ func menuBarStockRow(c *ui.Context, key any, name, code string, price, change, s
 	})
 	if row.Clicked() {
 		onOpen()
+	}
+	return row
+}
+
+func attachMenuBarRowDrag[T any](row ui.Element, t *ui.Theme, index int, makePayload func(int) T, indexOf func(T) int, onReorder func(from, to int)) {
+	row.Drag(makePayload(index))
+	if row.Dragging() {
+		row.Opacity(0.4)
+	}
+	if dragged, ok := ui.DragOver[T](row); ok {
+		if from := indexOf(dragged); from != index {
+			after := from < index
+			accent := t.Focus
+			row.DrawOver(func(p *ui.Painter, r ui.Rect) {
+				y := r.Y + 1
+				if after {
+					y = r.Y + r.H - 1
+				}
+				p.Fill(ui.Rect{X: r.X + 4, Y: y - 1, W: r.W - 8, H: 2}, accent, 1)
+			})
+		}
+	}
+	if dropped, ok := ui.Drop[T](row); ok {
+		if from := indexOf(dropped); from != index {
+			to := index
+			if from < index {
+				to = index + 1
+			}
+			onReorder(from, to)
+		}
 	}
 }
 

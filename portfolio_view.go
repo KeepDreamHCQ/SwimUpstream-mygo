@@ -58,6 +58,12 @@ func (a *app) portfolioView(c *ui.Context) {
 				if len(currencies) > 1 {
 					ui.Select(c, &p.currency, currencies).Label("持仓币种").MinHeight(fieldHeight)
 				}
+				if len(p.snapshot.Rows) > 0 {
+					toolbarSortButton(c, "持仓排序", holdingSortOptions, a.holdingsSortOrder(), func(order ui.SortOrder) {
+						p.positions.notice = ""
+						a.setHoldingsSort(order, a.sortedPositionRows(true), func(err error) { p.positions.actionError = err })
+					})
+				}
 				if secondaryAction(c, "成交记录").Clicked() {
 					p.positions.alerts.editingAlerts = false
 					p.positions.notice, p.positions.actionError = "", nil
@@ -172,30 +178,26 @@ func (p *portfolioPage) overview(c *ui.Context) {
 
 const dayReturnHint = "当日盈亏率 = 当日盈亏 ÷（日初市值 + 当日买入支出）"
 
-const (
-	valueColumn       = "value"
-	floatingColumn    = "floating"
-	totalProfitColumn = "totalProfit"
-	dayColumn         = "day"
-	weightColumn      = "weight"
-)
-
 func (a *app) positionTable(c *ui.Context) {
 	p := &a.portfolio
 	browser := &p.positions
-	if p.sort.Column == "" {
-		p.sort = ui.SortOrder{Column: valueColumn, Descending: true}
-	}
-	rows := p.positionRows(p.sort)
+	p.sort = a.holdingsSortOrder()
+	beforeSort := p.sort
+	rows := a.sortedPositionRows(true)
 	if browser.table.Selected == nil {
 		browser.selected = -1
 		browser.table.Selected = &browser.selected
 	}
 	browser.table.Sort = &p.sort
+	browser.table.KeepOffset = true
 	browser.table.Key = func(i int) any { return rows[i].Instrument }
 	browser.table.Label = func(i int) string {
 		row := rows[i]
 		return tradeSecurity{row.Instrument, p.instrumentName(row.Instrument, row.Name)}.label()
+	}
+	browser.table.Reorder = func(moved []int, to int) {
+		browser.notice = ""
+		a.reorderHoldings(rows, moved, to, func(err error) { browser.actionError = err })
 	}
 	browser.table.CellMenu = func(m *ui.Menu, i, _ int) {
 		row := rows[i]
@@ -207,8 +209,8 @@ func (a *app) positionTable(c *ui.Context) {
 		{Title: "浮动盈亏", Width: 94, Align: ui.End, ID: floatingColumn, Sortable: true},
 		{Title: "总收益", Width: 104, Align: ui.End, ID: totalProfitColumn, Sortable: true},
 		{Title: "当日盈亏", Width: 94, Align: ui.End, ID: dayColumn, Sortable: true},
-		{Title: "成本 / 现价", Width: 103, Align: ui.End},
-		{Title: "持有数量", Width: 87, Align: ui.End},
+		{Title: "成本 / 现价", Width: 112, Align: ui.End, ID: priceColumn, Sortable: true},
+		{Title: "持有数量", Width: 94, Align: ui.End, ID: quantityColumn, Sortable: true},
 		{Title: "仓位比", Width: 82, Align: ui.End, ID: weightColumn, Sortable: true},
 	}
 	openRow := -1
@@ -228,6 +230,10 @@ func (a *app) positionTable(c *ui.Context) {
 			}
 		})
 	})
+	if table.Changed() && p.sort != beforeSort {
+		browser.notice = ""
+		a.setHoldingsSort(p.sort, rows, func(err error) { browser.actionError = err })
+	}
 	if browser.returned {
 		browser.table.Focus(c)
 		browser.returned = false
@@ -238,51 +244,6 @@ func (a *app) positionTable(c *ui.Context) {
 	if openRow >= 0 && openRow < len(rows) {
 		a.openStock(browser, p.rowStock(rows[openRow]))
 	}
-}
-
-func (p *portfolioPage) positionRows(order ui.SortOrder) []portfolio.Row {
-	rows := slices.Clone(p.snapshot.Rows)
-	if _, ok := p.snapshot.ByCurrency[p.currency]; ok {
-		rows = slices.DeleteFunc(rows, func(row portfolio.Row) bool {
-			return row.Instrument.CurrencyCode() != p.currency
-		})
-	}
-	sortPositionRows(rows, order)
-	return rows
-}
-
-func sortPositionRows(rows []portfolio.Row, order ui.SortOrder) {
-	slices.SortFunc(rows, func(a, b portfolio.Row) int {
-		left, right := a.Value, b.Value
-		switch order.Column {
-		case floatingColumn:
-			left, right = a.Floating, b.Floating
-		case totalProfitColumn:
-			left, right = a.TotalProfit, b.TotalProfit
-		case dayColumn:
-			left, right = a.DayProfit, b.DayProfit
-		case weightColumn:
-			left, right = a.Weight, b.Weight
-		}
-		switch {
-		case left == nil && right != nil:
-			return 1
-		case left != nil && right == nil:
-			return -1
-		case left != nil && right != nil:
-			result := left.Cmp(right)
-			if order.Descending {
-				result = -result
-			}
-			if result != 0 {
-				return result
-			}
-		}
-		if result := cmp.Compare(a.Instrument.Code, b.Instrument.Code); result != 0 {
-			return result
-		}
-		return cmp.Compare(a.Instrument.Kind, b.Instrument.Kind)
-	})
 }
 
 func (p *portfolioPage) positionCell(c *ui.Context, row portfolio.Row, col int) {

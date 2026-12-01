@@ -23,16 +23,19 @@ import (
 var menuBarIcon []byte
 
 type menuBarPreferences struct {
-	HoldingsExpanded  bool `json:"holdings_expanded"`
-	FavoritesExpanded bool `json:"favorites_expanded"`
+	HoldingsExpanded  bool               `json:"holdings_expanded"`
+	FavoritesExpanded bool               `json:"favorites_expanded"`
+	HoldingsSort      listSortPreference `json:"holdings_sort,omitzero"`
+	FavoritesSort     listSortPreference `json:"favorites_sort,omitzero"`
 }
 
 type menuBar struct {
-	tray            *mygo.Tray
-	panel           *mygo.Window
-	panelFromWindow bool
-	preferences     menuBarPreferences
-	preferenceError error
+	tray              *mygo.Tray
+	panel             *mygo.Window
+	panelFromWindow   bool
+	preferences       menuBarPreferences
+	preferencesLoaded bool
+	preferenceError   error
 	favoriteError   error
 	status          statusBarSettings
 	statusRender    statusBarRender
@@ -53,6 +56,9 @@ func (a *app) menuBarPreferencesPath() (string, error) {
 func (a *app) loadMenuBarPreferences() error {
 	defaults := menuBarPreferences{HoldingsExpanded: true, FavoritesExpanded: true}
 	a.menuBar.preferences = defaults
+	a.menuBar.preferencesLoaded = true
+	a.portfolio.sort = defaultHoldingsSort
+	a.favoritesSort = defaultFavoritesSort
 	path, err := a.menuBarPreferencesPath()
 	if err != nil {
 		return err
@@ -67,8 +73,22 @@ func (a *app) loadMenuBarPreferences() error {
 	if err := json.Unmarshal(data, &defaults); err != nil {
 		return err
 	}
+	defaults.HoldingsSort = sanitizeSortPreference(defaults.HoldingsSort, holdingSortOptions, defaultHoldingsSort)
+	defaults.FavoritesSort = sanitizeSortPreference(defaults.FavoritesSort, favoriteSortOptions, defaultFavoritesSort)
 	a.menuBar.preferences = defaults
+	if defaults.HoldingsSort.Column != "" {
+		a.portfolio.sort = ui.SortOrder{Column: defaults.HoldingsSort.Column, Descending: defaults.HoldingsSort.Descending}
+	}
+	if defaults.FavoritesSort.Column != "" {
+		a.favoritesSort = ui.SortOrder{Column: defaults.FavoritesSort.Column, Descending: defaults.FavoritesSort.Descending}
+	}
 	return nil
+}
+
+func (a *app) openMenuBarPreferences() {
+	if err := a.loadMenuBarPreferences(); err != nil {
+		a.menuBar.preferenceError = fmt.Errorf("无法读取列表偏好 · %w", err)
+	}
 }
 
 func (a *app) saveMenuBarPreferences() error {
@@ -87,8 +107,8 @@ func (a *app) saveMenuBarPreferences() error {
 }
 
 func (a *app) loadMenuBarState() {
-	if err := a.loadMenuBarPreferences(); err != nil {
-		a.menuBar.preferenceError = fmt.Errorf("无法读取列表展开状态 · %w", err)
+	if !a.menuBar.preferencesLoaded {
+		a.openMenuBarPreferences()
 	}
 	file, err := a.settings.readFile()
 	if err == nil {
@@ -204,11 +224,7 @@ func (a *app) openHoldingFromMenuBar(row portfolio.Row) *stockDetail {
 	a.resetMainOverlays()
 	a.tab = portfolioTab
 	p.showHistory = false
-	order := p.sort
-	if order.Column == "" {
-		order = ui.SortOrder{Column: valueColumn, Descending: true}
-	}
-	p.positions.selected = slices.IndexFunc(p.positionRows(order), func(r portfolio.Row) bool {
+	p.positions.selected = slices.IndexFunc(a.sortedPositionRows(true), func(r portfolio.Row) bool {
 		return r.Instrument == row.Instrument
 	})
 	p.positions.table.Selected = &p.positions.selected
@@ -220,6 +236,11 @@ func (a *app) openHoldingFromMenuBar(row portfolio.Row) *stockDetail {
 func (a *app) openFavoriteFromMenuBar(stock market.Stock, index int) *stockDetail {
 	a.resetMainOverlays()
 	a.tab = favoritesTab
+	if matched := slices.IndexFunc(a.sortedFavorites(time.Now().In(market.Beijing)), func(s market.Stock) bool {
+		return s.Code == stock.Code
+	}); matched >= 0 {
+		index = matched
+	}
 	a.favorites.selected = index
 	a.favorites.table.Selected = &a.favorites.selected
 	a.openStock(&a.favorites, stock)

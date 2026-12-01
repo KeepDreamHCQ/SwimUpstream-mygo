@@ -515,10 +515,8 @@ func (a *app) favoritesView(c *ui.Context) {
 			}
 			return
 		}
-		var rows []market.Stock
-		if watch := a.market.watch; watch != nil {
-			rows = watch.Favorites()
-		}
+		now := time.Now().In(market.Beijing)
+		rows := a.sortedFavorites(now)
 		if len(rows) == 0 {
 			pageTitle(c, "自选")
 			p.selected = -1
@@ -527,7 +525,7 @@ func (a *app) favoritesView(c *ui.Context) {
 			emptyPanel(c, "暂无自选股票")
 			return
 		}
-		a.favoritesTable(c, p, rows)
+		a.favoritesTable(c, p, rows, now)
 		if p.alerts.editingAlerts {
 			if a.editPriceAlerts(c, p.alerts.stock, &p.alerts.priceAlertEditor) {
 				p.notice = "已保存提醒"
@@ -547,7 +545,7 @@ func (a *app) removeFavoriteFromList(p *stockBrowser, stock market.Stock) {
 	}
 }
 
-func (a *app) favoritesTable(c *ui.Context, p *stockBrowser, rows []market.Stock) {
+func (a *app) favoritesTable(c *ui.Context, p *stockBrowser, rows []market.Stock, now time.Time) {
 	if p.table.Selected == nil {
 		p.selected = -1
 		p.table.Selected = &p.selected
@@ -555,8 +553,16 @@ func (a *app) favoritesTable(c *ui.Context, p *stockBrowser, rows []market.Stock
 	if p.selected >= len(rows) {
 		p.selected = len(rows) - 1
 	}
+	a.favoritesSort = a.favoritesSortOrder()
+	beforeSort := a.favoritesSort
+	p.table.Sort = &a.favoritesSort
+	p.table.KeepOffset = true
 	p.table.Key = func(i int) any { return rows[i].Code }
 	p.table.Label = func(i int) string { return rows[i].Title() + " " + rows[i].Code }
+	p.table.Reorder = func(moved []int, to int) {
+		p.notice = ""
+		a.reorderFavorites(rows, moved, to, func(err error) { p.actionError = err })
+	}
 	p.table.CellMenu = func(m *ui.Menu, i, _ int) {
 		stock := rows[i]
 		a.stockActionMenu(m, p, stock.Instrument(), stock.Name, stock)
@@ -567,10 +573,16 @@ func (a *app) favoritesTable(c *ui.Context, p *stockBrowser, rows []market.Stock
 	m := &a.menuBar
 	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(spaceSM).Children(func() {
 		pageTitle(c, "自选")
-		if secondaryAction(c, "刷新").Disabled(m.refreshing).Clicked() {
-			p.notice, p.actionError = "", nil
-			a.refreshFavoriteQuotes()
-		}
+		ui.Row(c).Wrap().AlignItems(ui.Center).Gap(spaceSM).Children(func() {
+			toolbarSortButton(c, "自选排序", favoriteSortOptions, a.favoritesSort, func(order ui.SortOrder) {
+				p.notice = ""
+				a.setFavoritesSort(order, rows, func(err error) { p.actionError = err })
+			})
+			if secondaryAction(c, "刷新").Disabled(m.refreshing).Clicked() {
+				p.notice, p.actionError = "", nil
+				a.refreshFavoriteQuotes()
+			}
+		})
 	})
 	status := fmt.Sprintf("%d 只股票", len(rows))
 	var failed int
@@ -595,15 +607,14 @@ func (a *app) favoritesTable(c *ui.Context, p *stockBrowser, rows []market.Stock
 	} else if p.notice != "" {
 		statusLabel(c, p.notice)
 	}
-	now := time.Now().In(market.Beijing)
 	midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, market.Beijing)
 	c.After(midnight.Sub(now))
 	columns := []ui.TableColumn{
-		{Title: "代码", Width: 100},
-		{Title: "简称", MinWidth: 100},
-		{Title: "交易所", Width: 72},
-		{Title: "开盘价", Width: 128, Align: ui.End},
-		{Title: "涨跌幅", Width: 128, Align: ui.End},
+		{Title: "代码", Width: 100, ID: favCodeColumn, Sortable: true},
+		{Title: "简称", MinWidth: 100, ID: favNameColumn, Sortable: true},
+		{Title: "交易所", Width: 84, ID: favExchangeColumn, Sortable: true},
+		{Title: "开盘价", Width: 128, Align: ui.End, ID: favOpenColumn, Sortable: true},
+		{Title: "涨跌幅", Width: 128, Align: ui.End, ID: favChangeColumn, Sortable: true},
 	}
 	openRow := -1
 	table := dataTable(c, marketTheme, "自选明细", &p.table, columns, len(rows), func(row, col int) {
@@ -641,6 +652,10 @@ func (a *app) favoritesTable(c *ui.Context, p *stockBrowser, rows []market.Stock
 			openRow = row
 		}
 	})
+	if table.Changed() && a.favoritesSort != beforeSort {
+		p.notice = ""
+		a.setFavoritesSort(a.favoritesSort, rows, func(err error) { p.actionError = err })
+	}
 	if p.returned {
 		p.table.Focus(c)
 		p.returned = false

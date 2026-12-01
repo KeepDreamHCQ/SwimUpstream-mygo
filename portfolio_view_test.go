@@ -453,7 +453,7 @@ func TestPortfolioOpensHoldingDetail(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a := &app{ctx: t.Context(), tab: portfolioTab, portfolio: portfolioPage{ledger: ledger}}
+	a := &app{ctx: t.Context(), tab: portfolioTab, settings: appSettings{path: filepath.Join(t.TempDir(), "settings.json")}, portfolio: portfolioPage{ledger: ledger}}
 	view := ui.NewTester(a.view, windowWidth, windowHeight)
 	for _, tc := range positions {
 		t.Run(tc.stock.Code, func(t *testing.T) {

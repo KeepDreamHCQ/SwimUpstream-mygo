@@ -22,9 +22,10 @@ type app struct {
 	data        market.Data
 	dataError   error
 	tab         int
-	market      marketPage
-	favorites   stockBrowser
-	portfolio   portfolioPage
+	market        marketPage
+	favorites     stockBrowser
+	favoritesSort ui.SortOrder
+	portfolio     portfolioPage
 	settings    appSettings
 	menuBar     menuBar
 	listRefresh listQuoteRefresh
@@ -111,6 +112,7 @@ func main() {
 		a.openSearchHistory()
 		a.openDetailCache()
 		a.openWatch()
+		a.openMenuBarPreferences()
 		a.selectInitialTab()
 		bg := marketBase
 		if a.tab == portfolioTab {
