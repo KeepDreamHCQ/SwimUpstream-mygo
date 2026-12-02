@@ -171,12 +171,11 @@ func (m *menuBar) updateStatusItem() {
 		return
 	}
 	badges, tip := m.statusContent()
-	// Windows notification area only supports square icons, so keep the template icon there and update its tooltip.
+	next := statusBarRender{badgesMode: badges[0].text != "", badges: badges}
+	if next.badgesMode && (badges[0].dir == 0 || badges[1].text != "" && badges[1].dir == 0) {
+		next.dark = m.tray.Dark()
+	}
 	if runtime.GOOS == "darwin" {
-		next := statusBarRender{badgesMode: badges[0].text != "", badges: badges}
-		if next.badgesMode && (badges[0].dir == 0 || badges[1].text != "" && badges[1].dir == 0) {
-			next.dark = m.tray.Dark()
-		}
 		if next != m.statusRender {
 			icon, template := menuBarIcon, true
 			if next.badgesMode {
@@ -192,6 +191,12 @@ func (m *menuBar) updateStatusItem() {
 				log.Printf("无法更新状态栏行情 · %v", err)
 				return
 			}
+			m.statusRender = next
+		}
+	} else if runtime.GOOS == "windows" && m.taskbar != nil {
+		// Windows notification area only supports square icons, so show the live pill strip next to it on the taskbar.
+		if next != m.statusRender || tip != m.statusTip {
+			m.taskbar.update(next, tip)
 			m.statusRender = next
 		}
 	}
@@ -294,21 +299,141 @@ func statusBarFill(dir int8, dark bool) color.RGBA {
 	}
 }
 
+type taskbarLayoutInput struct {
+	taskbar    image.Rectangle
+	tray       image.Rectangle
+	monitor    image.Rectangle
+	badgeSize  image.Point
+	gap        int
+	suppressed bool
+}
+
+func computeTaskbarStatusBounds(in taskbarLayoutInput) (image.Rectangle, bool) {
+	if in.suppressed || in.badgeSize.X <= 0 || in.badgeSize.Y <= 0 {
+		return image.Rectangle{}, false
+	}
+	bar := in.taskbar.Intersect(in.monitor)
+	if bar.Empty() || bar.Dx() <= bar.Dy() || bar.Dy() < in.badgeSize.Y+4 {
+		return image.Rectangle{}, false
+	}
+	tray := in.tray.Intersect(bar)
+	if tray.Empty() {
+		return image.Rectangle{}, false
+	}
+	gap := max(0, in.gap)
+	var x int
+	if tray.Min.X-bar.Min.X >= bar.Max.X-tray.Max.X {
+		x = tray.Min.X - gap - in.badgeSize.X
+		if x < bar.Min.X+gap {
+			return image.Rectangle{}, false
+		}
+	} else {
+		x = tray.Max.X + gap
+		if x+in.badgeSize.X > bar.Max.X-gap {
+			return image.Rectangle{}, false
+		}
+	}
+	y := bar.Min.Y + (bar.Dy()-in.badgeSize.Y)/2
+	return image.Rect(x, y, x+in.badgeSize.X, y+in.badgeSize.Y), true
+}
+
+func taskbarBadgeHeight(dpi int) int {
+	if dpi <= 0 {
+		dpi = 96
+	}
+	return max(20, int(math.Round(24.0*float64(dpi)/96.0)))
+}
+
+func taskbarBadgeBGRA(img *image.RGBA) []byte {
+	if img == nil {
+		return nil
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	buf := make([]byte, w*h*4)
+	colOpaque := make([]bool, w)
+	minY, maxY := h, 0
+	for ly := range h {
+		y := b.Min.Y + ly
+		for lx := range w {
+			off := img.PixOffset(b.Min.X+lx, y)
+			r, g, bl, a := img.Pix[off], img.Pix[off+1], img.Pix[off+2], img.Pix[off+3]
+			if a != 0 {
+				colOpaque[lx] = true
+				if ly < minY {
+					minY = ly
+				}
+				if ly+1 > maxY {
+					maxY = ly + 1
+				}
+			}
+			r = min(r, a)
+			g = min(g, a)
+			bl = min(bl, a)
+			dstOff := (ly*w + lx) * 4
+			buf[dstOff], buf[dstOff+1], buf[dstOff+2], buf[dstOff+3] = bl, g, r, a
+		}
+	}
+	var spans [][2]int
+	start := -1
+	for lx, opaque := range colOpaque {
+		if opaque && start < 0 {
+			start = lx
+		} else if !opaque && start >= 0 {
+			spans = append(spans, [2]int{start, lx})
+			start = -1
+		}
+	}
+	if start >= 0 {
+		spans = append(spans, [2]int{start, w})
+	}
+	if len(spans) == 2 && minY < maxY {
+		// Bridge the tiny gap between two pills with alpha=1 so hover/click stays continuous across the pair.
+		for ly := minY; ly < maxY; ly++ {
+			for lx := spans[0][1]; lx < spans[1][0]; lx++ {
+				dstOff := (ly*w + lx) * 4
+				if buf[dstOff+3] == 0 {
+					buf[dstOff], buf[dstOff+1], buf[dstOff+2], buf[dstOff+3] = 0, 0, 0, 1
+				}
+			}
+		}
+	}
+	return buf
+}
+
 func statusBarBadgeIcon(badges [2]statusBarBadge, dark bool) ([]byte, error) {
 	// MyGo renders tray icons at 18 pt, so draw horizontal pills at 2x for Retina.
-	const (
-		height       = 36
-		pillTop      = 2
-		pillBottom   = 34
-		pillRadius   = 8.0
-		pillPadX     = 10
-		pillMinWidth = 36
-		pillGap      = 6
-		triWidth     = 12
-		triHeight    = 9
-		triGap       = 5
-		fontSize     = 25.0
-	)
+	canvas, err := renderStatusBarBadges(badges, dark, 36)
+	if err != nil {
+		return nil, err
+	}
+	var data bytes.Buffer
+	if err := png.Encode(&data, canvas); err != nil {
+		return nil, err
+	}
+	return data.Bytes(), nil
+}
+
+func renderStatusBarBadges(badges [2]statusBarBadge, dark bool, height int) (*image.RGBA, error) {
+	if height <= 0 {
+		height = 36
+	}
+	scale := float64(height) / 36.0
+	margin := max(1, int(math.Round(2*scale)))
+	pillTop := margin
+	pillBottom := max(pillTop+1, height-margin)
+	pillRadius := max(3.0, 8.0*scale)
+	pillPadX := max(4, int(math.Round(10*scale)))
+	pillMinWidth := height
+	pillGap := max(2, int(math.Round(6*scale)))
+	triWidth := max(6, int(math.Round(12*scale)))
+	triHeight := max(5, int(math.Round(9*scale)))
+	triGap := max(2, int(math.Round(5*scale)))
+	fontSize := 25.0 * scale
+
 	count := 1
 	if badges[1].text != "" {
 		count = 2
@@ -365,12 +490,7 @@ func statusBarBadgeIcon(badges [2]statusBarBadge, dark bool) ([]byte, error) {
 		drawer.DrawString(badge.text)
 		x0 += pw + pillGap
 	}
-
-	var data bytes.Buffer
-	if err := png.Encode(&data, canvas); err != nil {
-		return nil, err
-	}
-	return data.Bytes(), nil
+	return canvas, nil
 }
 
 func drawRoundedPill(dst *image.RGBA, left, top, right, bottom int, radius float64, fill color.RGBA) {

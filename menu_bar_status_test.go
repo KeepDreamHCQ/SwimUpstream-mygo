@@ -367,3 +367,273 @@ func TestWindowsToolbarStatusEntryAtBothWindowSizes(t *testing.T) {
 		t.Fatal("macOS title bar should not render duplicate Windows toolbar status entry")
 	}
 }
+
+func TestTaskbarStatusBadgeScalingAndBGRA(t *testing.T) {
+	for _, tc := range []struct {
+		dpi  int
+		want int
+	}{
+		{0, 24},
+		{96, 24},
+		{120, 30},
+		{144, 36},
+		{192, 48},
+	} {
+		if got := taskbarBadgeHeight(tc.dpi); got != tc.want {
+			t.Fatalf("taskbarBadgeHeight(%d) = %d, want %d", tc.dpi, got, tc.want)
+		}
+	}
+
+	for _, height := range []int{24, 30, 36, 48} {
+		for _, tc := range []struct {
+			badges [2]statusBarBadge
+			dark   bool
+			count  int
+		}{
+			{[2]statusBarBadge{{text: "7.99", dir: 1, arrow: true}}, true, 1},
+			{[2]statusBarBadge{{text: "—", dir: 0}}, false, 1},
+			{[2]statusBarBadge{{text: "+1.14%", dir: 1}, {text: "-1.18%", dir: -1}}, true, 2},
+		} {
+			img, err := renderStatusBarBadges(tc.badges, tc.dark, height)
+			if err != nil {
+				t.Fatalf("height=%d badges=%+v: %v", height, tc.badges, err)
+			}
+			frame := img.Bounds()
+			if frame.Dy() != height {
+				t.Fatalf("height=%d got Dy=%d", height, frame.Dy())
+			}
+			spans := horizontalOpaqueSpans(img)
+			if len(spans) != tc.count {
+				t.Fatalf("height=%d badges=%+v spans=%v, want %d", height, tc.badges, spans, tc.count)
+			}
+			for i, span := range spans {
+				wantFill := color.NRGBAModel.Convert(statusBarFill(tc.badges[i].dir, tc.dark)).(color.NRGBA)
+				var hasFill, hasWhite, hasGlyph bool
+				for y := range frame.Dy() {
+					for x := span[0]; x < span[1]; x++ {
+						px := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+						if px == wantFill {
+							hasFill = true
+						}
+						if px == (color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}) {
+							hasWhite = true
+						}
+						if px.A == 0xFF && px.R >= 200 && px.G >= 200 && px.B >= 200 && px != wantFill {
+							hasGlyph = true
+						}
+					}
+				}
+				if !hasFill || !hasGlyph || ((height >= 36 || tc.badges[i].text != "—") && !hasWhite) {
+					t.Fatalf("height=%d badges=%+v pill %d: hasFill=%v hasWhite=%v hasGlyph=%v", height, tc.badges, i, hasFill, hasWhite, hasGlyph)
+				}
+			}
+		}
+	}
+
+	pairImg, err := renderStatusBarBadges([2]statusBarBadge{
+		{text: "7.99", dir: 1, arrow: true},
+		{text: "420.125", dir: -1, arrow: true},
+	}, true, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, h := pairImg.Bounds().Dx(), pairImg.Bounds().Dy()
+	bgra := taskbarBadgeBGRA(pairImg)
+	if len(bgra) != w*h*4 {
+		t.Fatalf("len(bgra) = %d, want %d", len(bgra), w*h*4)
+	}
+	for i := 0; i < len(bgra); i += 4 {
+		b, g, r, a := bgra[i], bgra[i+1], bgra[i+2], bgra[i+3]
+		if b > a || g > a || r > a {
+			t.Fatalf("non-premultiplied BGRA pixel at %d: B=%d G=%d R=%d A=%d", i/4, b, g, r, a)
+		}
+	}
+
+	spans := horizontalOpaqueSpans(pairImg)
+	if len(spans) != 2 || spans[1][0] <= spans[0][1] {
+		t.Fatalf("unexpected pair spans: %v", spans)
+	}
+	minY, maxY := h, 0
+	var matchedFill bool
+	for y := range h {
+		for x := range w {
+			off := (y*w + x) * 4
+			px := pairImg.RGBAAt(x, y)
+			if px.A != 0 {
+				minY = min(minY, y)
+				maxY = max(maxY, y+1)
+				if px == statusGainFill && x >= spans[0][0] && x < spans[0][1] {
+					if bgra[off] != statusGainFill.B || bgra[off+1] != statusGainFill.G ||
+						bgra[off+2] != statusGainFill.R || bgra[off+3] != statusGainFill.A {
+						t.Fatalf("BGRA ordering mismatch at (%d,%d): got=%v want=%v", x, y, bgra[off:off+4], statusGainFill)
+					}
+					matchedFill = true
+				}
+			}
+		}
+	}
+	if !matchedFill {
+		t.Fatal("did not verify any gain fill pixel in BGRA buffer")
+	}
+	for y := minY; y < maxY; y++ {
+		for x := spans[0][1]; x < spans[1][0]; x++ {
+			off := (y*w + x) * 4
+			if bgra[off] != 0 || bgra[off+1] != 0 || bgra[off+2] != 0 || bgra[off+3] != 1 {
+				t.Fatalf("gap pixel (%d,%d) = %v, want [0 0 0 1]", x, y, bgra[off:off+4])
+			}
+		}
+	}
+	for _, corner := range [][2]int{{0, 0}, {w - 1, 0}, {0, h - 1}, {w - 1, h - 1}} {
+		off := (corner[1]*w + corner[0]) * 4
+		if bgra[off+3] != 0 {
+			t.Fatalf("outer corner %v alpha = %d, want 0", corner, bgra[off+3])
+		}
+	}
+
+	singleImg, err := renderStatusBarBadges([2]statusBarBadge{{text: "—", dir: 0}}, true, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleBGRA := taskbarBadgeBGRA(singleImg)
+	sw, sh := singleImg.Bounds().Dx(), singleImg.Bounds().Dy()
+	for _, corner := range [][2]int{{0, 0}, {sw - 1, 0}, {0, sh - 1}, {sw - 1, sh - 1}} {
+		off := (corner[1]*sw + corner[0]) * 4
+		if singleBGRA[off+3] != 0 {
+			t.Fatalf("single-pill corner %v alpha = %d, want 0", corner, singleBGRA[off+3])
+		}
+	}
+	for i := 3; i < len(singleBGRA); i += 4 {
+		if singleBGRA[i] == 1 {
+			t.Fatal("single pill should not produce alpha=1 bridge pixels")
+		}
+	}
+}
+
+func TestComputeTaskbarStatusBounds(t *testing.T) {
+	cases := []struct {
+		name   string
+		in     taskbarLayoutInput
+		want   image.Rectangle
+		wantOK bool
+	}{
+		{
+			name: "bottom LTR 100% DPI",
+			in: taskbarLayoutInput{
+				taskbar:   image.Rect(0, 1032, 1920, 1080),
+				tray:      image.Rect(1720, 1032, 1920, 1080),
+				monitor:   image.Rect(0, 0, 1920, 1080),
+				badgeSize: image.Pt(140, 24),
+				gap:       8,
+			},
+			want:   image.Rect(1572, 1044, 1712, 1068),
+			wantOK: true,
+		},
+		{
+			name: "bottom LTR 150% DPI",
+			in: taskbarLayoutInput{
+				taskbar:   image.Rect(0, 1548, 2880, 1620),
+				tray:      image.Rect(2580, 1548, 2880, 1620),
+				monitor:   image.Rect(0, 0, 2880, 1620),
+				badgeSize: image.Pt(210, 36),
+				gap:       12,
+			},
+			want:   image.Rect(2358, 1566, 2568, 1602),
+			wantOK: true,
+		},
+		{
+			name: "negative multi-monitor coordinates",
+			in: taskbarLayoutInput{
+				taskbar:   image.Rect(-1920, 1032, 0, 1080),
+				tray:      image.Rect(-200, 1032, 0, 1080),
+				monitor:   image.Rect(-1920, 0, 0, 1080),
+				badgeSize: image.Pt(120, 24),
+				gap:       8,
+			},
+			want:   image.Rect(-328, 1044, -208, 1068),
+			wantOK: true,
+		},
+		{
+			name: "top taskbar",
+			in: taskbarLayoutInput{
+				taskbar:   image.Rect(0, 0, 1920, 48),
+				tray:      image.Rect(1720, 0, 1920, 48),
+				monitor:   image.Rect(0, 0, 1920, 1080),
+				badgeSize: image.Pt(120, 24),
+				gap:       8,
+			},
+			want:   image.Rect(1592, 12, 1712, 36),
+			wantOK: true,
+		},
+		{
+			name: "RTL taskbar tray on left",
+			in: taskbarLayoutInput{
+				taskbar:   image.Rect(0, 1032, 1920, 1080),
+				tray:      image.Rect(0, 1032, 200, 1080),
+				monitor:   image.Rect(0, 0, 1920, 1080),
+				badgeSize: image.Pt(120, 24),
+				gap:       8,
+			},
+			want:   image.Rect(208, 1044, 328, 1068),
+			wantOK: true,
+		},
+		{
+			name: "auto-hide tucked 2px strip",
+			in: taskbarLayoutInput{
+				taskbar:   image.Rect(0, 1078, 1920, 1080),
+				tray:      image.Rect(1720, 1078, 1920, 1080),
+				monitor:   image.Rect(0, 0, 1920, 1080),
+				badgeSize: image.Pt(120, 24),
+				gap:       8,
+			},
+		},
+		{
+			name: "vertical taskbar",
+			in: taskbarLayoutInput{
+				taskbar:   image.Rect(0, 0, 64, 1080),
+				tray:      image.Rect(0, 880, 64, 1080),
+				monitor:   image.Rect(0, 0, 1920, 1080),
+				badgeSize: image.Pt(120, 24),
+				gap:       8,
+			},
+		},
+		{
+			name: "suppressed by fullscreen",
+			in: taskbarLayoutInput{
+				taskbar:    image.Rect(0, 1032, 1920, 1080),
+				tray:       image.Rect(1720, 1032, 1920, 1080),
+				monitor:    image.Rect(0, 0, 1920, 1080),
+				badgeSize:  image.Pt(120, 24),
+				gap:        8,
+				suppressed: true,
+			},
+		},
+		{
+			name: "empty tray rect",
+			in: taskbarLayoutInput{
+				taskbar:   image.Rect(0, 1032, 1920, 1080),
+				monitor:   image.Rect(0, 0, 1920, 1080),
+				badgeSize: image.Pt(120, 24),
+				gap:       8,
+			},
+		},
+		{
+			name: "narrow taskbar lacks room",
+			in: taskbarLayoutInput{
+				taskbar:   image.Rect(0, 1032, 260, 1080),
+				tray:      image.Rect(160, 1032, 260, 1080),
+				monitor:   image.Rect(0, 0, 260, 1080),
+				badgeSize: image.Pt(160, 24),
+				gap:       8,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := computeTaskbarStatusBounds(tc.in)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("computeTaskbarStatusBounds = (%v, %v), want (%v, %v)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}

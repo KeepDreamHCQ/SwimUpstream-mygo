@@ -31,6 +31,7 @@ type menuBarPreferences struct {
 
 type menuBar struct {
 	tray              *mygo.Tray
+	taskbar           *taskbarStatusStrip
 	panel             *mygo.Window
 	panelFromWindow   bool
 	preferences       menuBarPreferences
@@ -129,6 +130,15 @@ func (a *app) trayContextMenu() *mygo.Menu {
 	})
 }
 
+func (a *app) openTrayContextMenu(tray *mygo.Tray, trayMenu *mygo.Menu) {
+	if panel := a.menuBar.panel; panel != nil {
+		panel.Close()
+	}
+	tray.SetMenu(trayMenu)
+	defer tray.SetMenu(nil)
+	tray.PopUpMenu()
+}
+
 func (a *app) installMenuBar() {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 		return
@@ -143,21 +153,17 @@ func (a *app) installMenuBar() {
 	}
 	m := &a.menuBar
 	m.tray, m.statusTip = tray, menuBarToolTip
-	m.updateStatusItem()
 	tray.OnClick(func() { a.toggleMenuBar(tray) })
 	if runtime.GOOS == "windows" {
 		trayMenu := a.trayContextMenu()
-		tray.OnRightClick(func() {
-			if panel := m.panel; panel != nil {
-				panel.Close()
-			}
-			tray.SetMenu(trayMenu)
-			defer tray.SetMenu(nil)
-			tray.PopUpMenu()
-		})
+		tray.OnRightClick(func() { a.openTrayContextMenu(tray, trayMenu) })
+		m.taskbar = newTaskbarStatusStrip(func() { a.toggleMenuBar(tray) }, func() { a.openTrayContextMenu(tray, trayMenu) })
 	}
+	m.updateStatusItem()
 	tray.OnAppearanceChange(func() { m.updateStatusItem() })
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		m.taskbar.close()
+		m.taskbar = nil
 		tray.Destroy()
 		m.tray = nil
 	})
