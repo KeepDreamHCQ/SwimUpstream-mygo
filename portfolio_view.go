@@ -268,7 +268,7 @@ func (p *portfolioPage) positionCell(c *ui.Context, row portfolio.Row, col int) 
 	case 3:
 		amount := moneyText(row.TotalProfit, true)
 		ui.Text(c, amount).SingleLine().Ellipsis("…").FontFeatures("tnum").TextColor(amountColor(theme, row.TotalProfit)).
-			Tooltip(amount + "\n总收益 = 历次已实现盈亏 + 当前浮动盈亏（含买卖手续费）")
+			Tooltip(amount + "\n总收益 = 历次清仓已实现盈亏 + 当前浮动盈亏（含买卖手续费）")
 	case 4:
 		pnlCell(c, row.DayProfit, row.DayReturn, dayReturnHint)
 	case 5:
@@ -320,7 +320,11 @@ func priceText(price *big.Rat) string {
 	if price == nil {
 		return "—"
 	}
-	return strings.TrimRight(strings.TrimRight(price.FloatString(market.PriceDecimals), "0"), ".")
+	text := strings.TrimRight(strings.TrimRight(price.FloatString(market.PriceDecimals), "0"), ".")
+	if text == "-0" {
+		return "0"
+	}
+	return text
 }
 
 func percentText(value *big.Rat, signed bool) string {

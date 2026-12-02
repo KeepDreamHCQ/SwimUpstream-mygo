@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"math/big"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -332,6 +333,8 @@ func TestPortfolioTotalProfitColumn(t *testing.T) {
 	now := time.Now().In(market.Beijing)
 	prior := now.AddDate(0, 0, -2)
 	for _, trade := range []portfolio.Trade{
+		{Instrument: stock, Name: "平安银行", At: prior.AddDate(0, 0, -1), Side: portfolio.Buy, Quantity: 1, Price: 100_000},
+		{Instrument: stock, At: prior.AddDate(0, 0, -1).Add(time.Minute), Side: portfolio.Sell, Quantity: 1, Price: 200_000},
 		{Instrument: stock, Name: "平安银行", At: prior, Side: portfolio.Buy, Quantity: 10, Price: 100_000, Fee: 10_000},
 		{Instrument: stock, At: prior.Add(time.Minute), Side: portfolio.Sell, Quantity: 5, Price: 120_000, Fee: 10_000},
 		{Instrument: etf, Name: "证券ETF", At: prior, Side: portfolio.Buy, Quantity: 20, Price: 100_000},
@@ -369,7 +372,7 @@ func TestPortfolioTotalProfitColumn(t *testing.T) {
 		view.SetSize(size[0], size[1])
 		table, tableOK := view.AccessByRole(ui.RoleTable, "持仓明细")
 		header, ok := view.AccessByRole(ui.RoleColumnHeader, "总收益")
-		amount, shown := view.Find("+68.00")
+		amount, shown := view.Find("+78.00")
 		if !tableOK || !ok || !shown || header.Bounds.X+header.Bounds.W > table.Bounds.X+table.Bounds.W ||
 			amount.X < header.Bounds.X || amount.X+amount.W > header.Bounds.X+header.Bounds.W || amount.Y+amount.H > table.Bounds.Y+table.Bounds.H {
 			t.Fatalf("total profit is outside its column or window at %v: header=%+v, amount=%+v", size, header.Bounds, amount)
@@ -411,7 +414,7 @@ func TestPortfolioTotalProfitColumn(t *testing.T) {
 	fill("成交价（元）", "25")
 	click("保存成交")
 	click("返回持仓")
-	if !view.HasText("+74.00") || view.HasText("+68.00") {
+	if !view.HasText("+84.00") || view.HasText("+78.00") {
 		t.Fatalf("total profit did not recalculate after adding trade: %q", view.Texts())
 	}
 
@@ -427,7 +430,7 @@ func TestPortfolioTotalProfitColumn(t *testing.T) {
 	click("删除")
 	click("确认删除")
 	click("返回持仓")
-	if !view.HasText("+125.00") || view.HasText("+74.00") {
+	if !view.HasText("+135.00") || view.HasText("+84.00") {
 		t.Fatalf("total profit did not recalculate after deleting trade: %q", view.Texts())
 	}
 }
@@ -1278,6 +1281,22 @@ func TestHoldingsAndFavoritesContextMenus(t *testing.T) {
 		view.Frame()
 		if !view.HasText("暂无自选股票") || view.HasText("自选文件已关闭") || a.favorites.selected != -1 {
 			t.Fatalf("empty favorites state at %v failed: selected=%d texts=%q", size, a.favorites.selected, view.Texts())
+		}
+	}
+}
+
+func TestPriceTextNegativeAndZero(t *testing.T) {
+	cases := []struct {
+		in   *big.Rat
+		want string
+	}{
+		{big.NewRat(-10, 1), "-10"},
+		{big.NewRat(-1, 100_000), "0"},
+		{big.NewRat(405_084, 10_000), "40.5084"},
+	}
+	for _, tc := range cases {
+		if got := priceText(tc.in); got != tc.want {
+			t.Errorf("priceText(%v) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

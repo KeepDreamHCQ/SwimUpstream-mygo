@@ -227,7 +227,7 @@ func (a *app) menuBarPositions(c *ui.Context, rows []portfolio.Row) {
 		cost := menuBarMetric{
 			text:  "成本 " + priceText(row.UnitCost),
 			color: theme.TextMuted,
-			hint:  "每股持仓成本 " + menuBarPrice(row.UnitCost, currency) + "（含买入手续费）",
+			hint:  "每股摊薄成本 " + menuBarPrice(row.UnitCost, currency) + "（含买卖手续费）",
 		}
 
 		open := menuBarMetric{text: "今开 —", color: theme.TextMuted, hint: "暂无今日开盘价\n" + hint}

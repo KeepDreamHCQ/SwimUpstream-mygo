@@ -84,9 +84,14 @@ func replay(trades []Trade, dayStart time.Time) (map[market.Instrument]*holding,
 					trade.Instrument.Code, trade.At.In(market.Beijing).Format(time.DateTime), trade.Quantity, h.quantity)
 			}
 			remaining := h.quantity - trade.Quantity
-			h.cost.Mul(&h.cost, big.NewRat(remaining, h.quantity))
 			h.quantity = remaining
 			amount.Sub(amount, fee)
+			if remaining == 0 {
+				// Clearing the position closes the current diluted-cost cycle, matching broker statements.
+				h.cost.SetInt64(0)
+			} else {
+				h.cost.Sub(&h.cost, amount)
+			}
 			h.netCashFlow.Add(&h.netCashFlow, amount)
 			if today {
 				h.sells.Add(&h.sells, amount)
@@ -189,7 +194,7 @@ func subtract(a, b *big.Rat) *big.Rat {
 }
 
 func ratio(amount, basis *big.Rat) *big.Rat {
-	if amount == nil || basis == nil || basis.Sign() == 0 {
+	if amount == nil || basis == nil || basis.Sign() <= 0 {
 		return nil
 	}
 	return new(big.Rat).Quo(amount, basis)

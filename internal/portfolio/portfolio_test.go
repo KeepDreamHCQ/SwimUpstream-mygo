@@ -45,7 +45,7 @@ func checkAmount(t *testing.T, label string, got *big.Rat, want string) {
 	}
 }
 
-func TestSnapshotMovingAverageAndDailyCashFlows(t *testing.T) {
+func TestSnapshotDilutedCostAndDailyCashFlows(t *testing.T) {
 	ledger := testLedger(t)
 	record(t, ledger,
 		Trade{Instrument: stock, At: day.AddDate(0, 0, -1), Side: Buy, Quantity: 100, Price: 80_000},
@@ -69,8 +69,9 @@ func TestSnapshotMovingAverageAndDailyCashFlows(t *testing.T) {
 			if row.Quantity != 110 {
 				t.Errorf("shares = %d, want 110", row.Quantity)
 			}
-			checkAmount(t, "unit cost", row.UnitCost, "1351/150")
-			checkAmount(t, "floating profit", row.Floating, "4939/15")
+			checkAmount(t, "unit cost", row.UnitCost, "436/55")
+			checkAmount(t, "floating profit", row.Floating, "448")
+			checkAmount(t, "return", row.Return, "56/109")
 			checkAmount(t, "stock total profit", row.TotalProfit, "448")
 			checkAmount(t, "stock day profit", row.DayProfit, "248")
 			checkAmount(t, "weight", row.Weight, "1320/1395")
@@ -91,24 +92,94 @@ func TestSnapshotTotalProfitReplaysEarlierPositions(t *testing.T) {
 		Trade{Instrument: stock, At: day.AddDate(0, 0, -1), Side: Buy, Quantity: 10, Price: 200_000, Fee: 10_000},
 	)
 	quotes := map[market.Instrument]market.Quote{stock: {Last: market.MinuteQuote{At: day, Price: 220_000}}}
-	checkTotal := func(want string) {
+	checkRow := func(wantTotal, wantUnitCost, wantFloating string) {
 		t.Helper()
 		snapshot, err := ledger.Snapshot(day, quotes)
 		if err != nil || len(snapshot.Rows) != 1 {
 			t.Fatalf("snapshot = %+v, %v", snapshot, err)
 		}
-		checkAmount(t, "total profit", snapshot.Rows[0].TotalProfit, want)
+		checkAmount(t, "total profit", snapshot.Rows[0].TotalProfit, wantTotal)
+		checkAmount(t, "unit cost", snapshot.Rows[0].UnitCost, wantUnitCost)
+		checkAmount(t, "floating profit", snapshot.Rows[0].Floating, wantFloating)
 	}
-	checkTotal("37")
+	checkRow("37", "20.1", "19")
 
 	sale := ledger.Trades()[1]
 	sale.Price = 130_000
 	record(t, ledger, sale)
-	checkTotal("47")
+	checkRow("47", "20.1", "19")
 	if err := ledger.Delete(sale.ID); err != nil {
 		t.Fatal(err)
 	}
-	checkTotal("138")
+	checkRow("138", "15.1", "138")
+}
+
+func TestSnapshotDilutedCostEdgeCases(t *testing.T) {
+	t.Run("eastmoney holding cycle", func(t *testing.T) {
+		ledger := testLedger(t)
+		record(t, ledger,
+			Trade{Instrument: stock, At: day.AddDate(0, 0, -3), Side: Buy, Quantity: 500, Price: 398_600, Fee: 52_000},
+			Trade{Instrument: stock, At: day.AddDate(0, 0, -2), Side: Buy, Quantity: 500, Price: 419_000, Fee: 54_500},
+			Trade{Instrument: stock, At: day.AddDate(0, 0, -1), Side: Sell, Quantity: 500, Price: 420_000, Fee: 159_500},
+			Trade{Instrument: stock, At: day, Side: Buy, Quantity: 300, Price: 416_500, Fee: 51_200},
+		)
+		snapshot, err := ledger.Snapshot(day, map[market.Instrument]market.Quote{
+			stock: {Last: market.MinuteQuote{At: day, Price: 417_700}},
+		})
+		if err != nil || len(snapshot.Rows) != 1 {
+			t.Fatalf("snapshot = %+v, %v", snapshot, err)
+		}
+		row := snapshot.Rows[0]
+		if row.Quantity != 800 {
+			t.Fatalf("quantity = %d, want 800", row.Quantity)
+		}
+		checkAmount(t, "unit cost", row.UnitCost, "40.5084")
+		checkAmount(t, "floating profit", row.Floating, "1009.28")
+		checkAmount(t, "total profit", row.TotalProfit, "1009.28")
+		checkAmount(t, "return", row.Return, "100928/3240672")
+	})
+
+	t.Run("zero diluted cost", func(t *testing.T) {
+		ledger := testLedger(t)
+		record(t, ledger,
+			Trade{Instrument: stock, At: day.AddDate(0, 0, -1), Side: Buy, Quantity: 100, Price: 100_000},
+			Trade{Instrument: stock, At: day, Side: Sell, Quantity: 50, Price: 200_000},
+		)
+		snapshot, err := ledger.Snapshot(day, map[market.Instrument]market.Quote{
+			stock: {Last: market.MinuteQuote{At: day, Price: 250_000}},
+		})
+		if err != nil || len(snapshot.Rows) != 1 {
+			t.Fatalf("snapshot = %+v, %v", snapshot, err)
+		}
+		row := snapshot.Rows[0]
+		checkAmount(t, "unit cost", row.UnitCost, "0")
+		checkAmount(t, "floating profit", row.Floating, "1250")
+		checkAmount(t, "total profit", row.TotalProfit, "1250")
+		if row.Return != nil {
+			t.Errorf("return = %v, want nil when cost is zero", row.Return)
+		}
+	})
+
+	t.Run("negative diluted cost", func(t *testing.T) {
+		ledger := testLedger(t)
+		record(t, ledger,
+			Trade{Instrument: stock, At: day.AddDate(0, 0, -1), Side: Buy, Quantity: 100, Price: 100_000},
+			Trade{Instrument: stock, At: day, Side: Sell, Quantity: 50, Price: 300_000},
+		)
+		snapshot, err := ledger.Snapshot(day, map[market.Instrument]market.Quote{
+			stock: {Last: market.MinuteQuote{At: day, Price: 300_000}},
+		})
+		if err != nil || len(snapshot.Rows) != 1 {
+			t.Fatalf("snapshot = %+v, %v", snapshot, err)
+		}
+		row := snapshot.Rows[0]
+		checkAmount(t, "unit cost", row.UnitCost, "-10")
+		checkAmount(t, "floating profit", row.Floating, "2000")
+		checkAmount(t, "total profit", row.TotalProfit, "2000")
+		if row.Return != nil {
+			t.Errorf("return = %v, want nil when cost is negative", row.Return)
+		}
+	})
 }
 
 func TestSnapshotDoesNotCombineQuoteCurrencies(t *testing.T) {
