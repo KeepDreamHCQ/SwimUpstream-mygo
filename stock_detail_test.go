@@ -367,7 +367,9 @@ func TestStockDetailChartAtBothWindowSizes(t *testing.T) {
 					t.Fatalf("period controls overflow default window: %+v", period)
 				}
 			}
-			view.Scroll(w/2, h-30, 0, 850)
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 155)
+			}
 			plot, ok := view.AccessByRole(ui.RoleImage, "日 K图")
 			if !ok || plot.Bounds.W <= 0 {
 				t.Fatalf("chart missing: %q", view.Texts())
@@ -378,14 +380,12 @@ func TestStockDetailChartAtBothWindowSizes(t *testing.T) {
 			if d.period != fiveMinuteChart {
 				t.Fatalf("period=%v, want five minutes", d.period)
 			}
-			view.Scroll(w/2, h-30, 0, 850)
 			if err := view.Click("周 K"); err != nil {
 				t.Fatal(err)
 			}
 			if d.period != weekChart {
 				t.Fatalf("period=%v, want week", d.period)
 			}
-			view.Scroll(w/2, h-30, 0, 850)
 			if err := view.Click("恢复默认"); err != nil {
 				t.Fatal(err)
 			}
@@ -409,7 +409,7 @@ func TestStockDetailCandleZoomAtBothWindowSizes(t *testing.T) {
 			view := ui.NewTester(a.view, size[0], size[1])
 			w, h := float32(size[0]), float32(size[1])
 			if size[0] == minWindowWidth {
-				view.Scroll(w/2, h-30, 0, 90)
+				view.Scroll(w/2, h-30, 0, 275)
 			}
 			assertRange := func(count, end int) {
 				t.Helper()
@@ -466,9 +466,13 @@ func TestStockDetailCandleZoomAtBothWindowSizes(t *testing.T) {
 			click(zoomIn)
 			assertButton(zoomIn, true)
 
-			view.Scroll(w/2, h-30, 0, 850)
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, -120)
+			}
 			click("恢复默认")
-			view.Scroll(w/2, h-30, 0, -850)
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 120)
+			}
 			assertRange(240, total)
 		})
 	}
@@ -484,7 +488,7 @@ func TestStockDetailCandlePanAtBothWindowSizes(t *testing.T) {
 			view := ui.NewTester(a.view, size[0], size[1])
 			w, h := float32(size[0]), float32(size[1])
 			if size[0] == minWindowWidth {
-				view.Scroll(w/2, h-30, 0, 120)
+				view.Scroll(w/2, h-30, 0, 275)
 			}
 			assertRange := func(count, end int) {
 				t.Helper()
@@ -574,11 +578,15 @@ func TestStockDetailCandlePanAtBothWindowSizes(t *testing.T) {
 			view.Release(x+step, y)
 			assertRange(total, total)
 
-			view.Scroll(w/2, h-30, 0, 850)
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, -120)
+			}
 			if err := view.Click("恢复默认"); err != nil {
 				t.Fatal(err)
 			}
-			view.Scroll(w/2, h-30, 0, -850)
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 120)
+			}
 			assertRange(240, total)
 		})
 	}
@@ -1322,7 +1330,7 @@ func TestStockDetailPersistenceAndRealtimeQuoteAtBothWindowSizes(t *testing.T) {
 				}
 			}
 			if size[0] == minWindowWidth {
-				view.Scroll(w/2, h-30, 0, 120)
+				view.Scroll(w/2, h-30, 0, 220)
 			}
 			if _, ok := view.AccessByRole(ui.RoleImage, "日 K图"); !ok {
 				t.Fatalf("persisted Day K chart not rendered: %q", view.Texts())
@@ -1341,7 +1349,7 @@ func TestStockDetailPersistenceAndRealtimeQuoteAtBothWindowSizes(t *testing.T) {
 				},
 			}
 			if size[0] == minWindowWidth {
-				view.Scroll(w/2, h-30, 0, -120)
+				view.Scroll(w/2, h-30, 0, -220)
 			}
 			view.Frame()
 			for _, live := range []string{"8.02", "+0.19  +2.43%", "8.05(+2.81%)", "7.81(-0.26%)", "3.07%"} {
@@ -1357,27 +1365,26 @@ func TestStockDetailPersistenceAndRealtimeQuoteAtBothWindowSizes(t *testing.T) {
 					t.Fatalf("click %q: %v\n%q", label, err, view.Texts())
 				}
 			}
-			view.Scroll(w/2, h-30, 0, 850)
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 155)
+			}
 			click("分时")
-			view.Scroll(w/2, h-30, 0, -300)
 			if _, ok := view.AccessByRole(ui.RoleImage, "分时图"); !ok {
 				t.Fatalf("persisted intraday chart not rendered: %q", view.Texts())
 			}
-			view.Scroll(w/2, h-30, 0, 850)
 			click("5 分")
-			view.Scroll(w/2, h-30, 0, -300)
 			if _, ok := view.AccessByRole(ui.RoleImage, "5 分图"); !ok {
 				t.Fatalf("persisted 5-min chart not rendered: %q", view.Texts())
 			}
-			view.Scroll(w/2, h-30, 0, 850)
 			click("年 K")
-			view.Scroll(w/2, h-30, 0, -300)
 			if _, ok := view.AccessByRole(ui.RoleImage, "年 K图"); !ok {
 				t.Fatalf("Year K chart was not hydrated from persisted Month bars: %q", view.Texts())
 			}
 
 			// Verify persisted analysis sections.
-			view.Scroll(w/2, h-30, 0, -850)
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, -155)
+			}
 			click("板块分析")
 			if !view.HasText("高股息") {
 				t.Fatalf("persisted sectors missing: %q", view.Texts())
@@ -1827,13 +1834,20 @@ func TestStockDetailSevenSectionsAndOverlaysAtBothWindowSizes(t *testing.T) {
 			}
 
 			// 2. Intraday 5-level order book toggle + 1m period + history replay modal
-			view.Scroll(w/2, h-30, 0, 850)
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 180)
+			}
 			if err := view.Click("分时"); err != nil {
 				t.Fatal(err)
 			}
-			view.Scroll(w/2, h-30, 0, -500)
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 280)
+			}
 			if !view.HasText("五档") || !view.HasText("7.87") || !view.HasText("7.88") {
 				t.Fatalf("missing 5-level order book in intraday view: %q", view.Texts())
+			}
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, -280)
 			}
 			if err := view.Click("收起五档"); err != nil {
 				t.Fatal(err)
@@ -1841,11 +1855,9 @@ func TestStockDetailSevenSectionsAndOverlaysAtBothWindowSizes(t *testing.T) {
 			if !d.orderBookCollapsed {
 				t.Fatal("order book did not collapse")
 			}
-			view.Scroll(w/2, h-30, 0, 850)
 			if err := view.Click("1 分"); err != nil {
 				t.Fatal(err)
 			}
-			view.Scroll(w/2, h-30, 0, -400)
 			if _, ok := view.AccessByRole(ui.RoleImage, "1 分图"); !ok {
 				t.Fatalf("1-minute chart missing: %q", view.Texts())
 			}
@@ -2072,7 +2084,7 @@ func TestOrderBookModeTabsStayOnSingleRow(t *testing.T) {
 				view := ui.NewTester(a.view, size[0], size[1])
 				w, h := float32(size[0]), float32(size[1])
 				if size[0] < 780 {
-					view.Scroll(w/2, h-30, 0, 380)
+					view.Scroll(w/2, h-30, 0, 480)
 				}
 				tabList, listOK := view.AccessByRole(ui.RoleTabList, "盘口口径")
 				volTab, volOK := view.AccessByRole(ui.RoleTab, "量")
@@ -2763,7 +2775,7 @@ func TestChartIndicatorPopoverAtBothWindowSizes(t *testing.T) {
 			if !ok || popup.Bounds.X < 0 || popup.Bounds.Y < 0 || popup.Bounds.X+popup.Bounds.W > w+1 || popup.Bounds.Y+popup.Bounds.H > h+1 {
 				t.Fatalf("indicator popover out of window bounds at %dx%d: %+v", size[0], size[1], popup)
 			}
-			for _, want := range []string{"MA5", "MA10", "MA30", "MA60", "BOLL", "高低价标注", "上证指数", "成交量", "MAVOL5", "MACD", "主力资金"} {
+			for _, want := range []string{"MA5", "MA10", "MA30", "MA60", "BOLL", "高低价标注", "买卖标识", "上证指数", "成交量", "MAVOL5", "MACD", "主力资金"} {
 				if _, found := view.AccessByRole(ui.RoleCheckBox, want); !found {
 					t.Fatalf("missing day K checkbox %q at %dx%d", want, size[0], size[1])
 				}
@@ -2808,7 +2820,7 @@ func TestChartIndicatorPopoverAtBothWindowSizes(t *testing.T) {
 			if err := view.Click("指标"); err != nil {
 				t.Fatalf("open indicator popover on intraday: %v", err)
 			}
-			for _, want := range []string{"均价", "昨收", "上证指数", "主力资金"} {
+			for _, want := range []string{"均价", "昨收", "买卖标识", "上证指数", "主力资金"} {
 				if _, found := view.AccessByRole(ui.RoleCheckBox, want); !found {
 					t.Fatalf("missing intraday checkbox %q", want)
 				}
@@ -2858,6 +2870,9 @@ func TestChartIndicatorPopoverAtBothWindowSizes(t *testing.T) {
 			if err := view.Click("指标"); err != nil {
 				t.Fatalf("open indicator popover on five-day: %v", err)
 			}
+			if _, found := view.AccessByRole(ui.RoleCheckBox, "买卖标识"); found {
+				t.Fatalf("unexpected trade marker checkbox on five-day")
+			}
 			if flowCB, ok := view.AccessByRole(ui.RoleCheckBox, "主力资金"); !ok || flowCB.Disabled || !view.HasText("五日暂不支持") {
 				t.Fatalf("carried-over enabled 主力资金 on five-day should remain uncheckable: %+v texts=%q", flowCB, view.Texts())
 			}
@@ -2876,6 +2891,9 @@ func TestChartIndicatorPopoverAtBothWindowSizes(t *testing.T) {
 			view.Frame()
 			if err := view.Click("指标"); err != nil {
 				t.Fatalf("open indicator popover on quarter K: %v", err)
+			}
+			if _, found := view.AccessByRole(ui.RoleCheckBox, "买卖标识"); found {
+				t.Fatalf("unexpected trade marker checkbox on quarter K")
 			}
 			if flowCB, ok := view.AccessByRole(ui.RoleCheckBox, "主力资金"); !ok || !flowCB.Disabled || !view.HasText("仅日/周/月K") {
 				t.Fatalf("quarter K should disable 主力资金 with reason: %+v texts=%q", flowCB, view.Texts())
@@ -2934,7 +2952,7 @@ func TestChartPopupSpecAndPlacement(t *testing.T) {
 	ind := defaultChartIndicators()
 	ind.ma = [len(averages)]bool{true, true, true, true}
 	ind.boll = true
-	spec := buildStockPopupSpec("test-popup", stock, dayChart, sliced, indexOverlay{}, mainFlowOverlay{}, ind, 0, chartCtx, 2, ui.Hex("#F5F5F5"), 720, 220, ui.Rect{X: 24, Y: 160, W: 992, H: 236})
+	spec := buildStockPopupSpec("test-popup", stock, dayChart, sliced, indexOverlay{}, mainFlowOverlay{}, tradeMarkerOverlay{}, ind, 0, chartCtx, 2, ui.Hex("#F5F5F5"), 720, 220, ui.Rect{X: 24, Y: 160, W: 992, H: 236})
 	if spec.title != "2026-10-08" || spec.subtitle != "周四" {
 		t.Fatalf("unexpected popup header: title=%q subtitle=%q", spec.title, spec.subtitle)
 	}
@@ -2966,7 +2984,7 @@ func TestChartPopupSpecAndPlacement(t *testing.T) {
 	hkPoints[0].bar.Turnover = nil
 	hkSlice.points = hkPoints
 	hkStock := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
-	hkSpec := buildStockPopupSpec("hk-popup", hkStock, dayChart, hkSlice, indexOverlay{}, mainFlowOverlay{}, defaultChartIndicators(), 0, chartCtx, 2, ui.Hex("#F5F5F5"), 180, 220, ui.Rect{X: 24, Y: 160, W: 992, H: 236})
+	hkSpec := buildStockPopupSpec("hk-popup", hkStock, dayChart, hkSlice, indexOverlay{}, mainFlowOverlay{}, tradeMarkerOverlay{}, defaultChartIndicators(), 0, chartCtx, 2, ui.Hex("#F5F5F5"), 180, 220, ui.Rect{X: 24, Y: 160, W: 992, H: 236})
 	hkRows := map[string]string{}
 	for _, g := range hkSpec.groups {
 		for _, r := range g {
@@ -3045,7 +3063,7 @@ func TestChartHoverPopupUIAtBothWindowSizes(t *testing.T) {
 			view := ui.NewTester(a.view, size[0], size[1])
 			w, h := float32(size[0]), float32(size[1])
 			if size[0] == minWindowWidth {
-				view.Scroll(w/2, h-30, 0, 120)
+				view.Scroll(w/2, h-30, 0, 275)
 				view.Move(0, 0)
 			}
 
@@ -3185,6 +3203,587 @@ func TestChartHoverPopupUIAtBothWindowSizes(t *testing.T) {
 			dateRect, ok := view.Find("2026-11-30")
 			if !ok || dateRect.X < 0 || dateRect.Y < 0 || dateRect.X+dateRect.W > w+1 || dateRect.Y+dateRect.H > h+1 {
 				t.Fatalf("seriesPlot hover popup missing or out of bounds at %dx%d: %+v texts=%q", size[0], size[1], dateRect, view.Texts())
+			}
+		})
+	}
+}
+
+func TestStockDetailTradeHistoryAtBothWindowSizes(t *testing.T) {
+	now := time.Now().In(market.Beijing).Truncate(time.Second)
+	stock := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+	emptyStock := market.Stock{Code: "000001", Name: "平安银行", Exchange: "SZ"}
+	etf := market.Stock{Code: "512880", Name: "证券ETF", Exchange: "SH"}
+	hk := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+
+	newFixture := func(t *testing.T) (*app, *portfolio.Ledger) {
+		t.Helper()
+		dir := t.TempDir()
+		ledger, err := portfolio.Open(filepath.Join(dir, "trades.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ledger.Close() })
+		for _, trade := range []portfolio.Trade{
+			{Instrument: stock.Instrument(), Name: stock.Name, At: now.Add(-2 * time.Hour), Side: portfolio.Buy, Quantity: 1000, Price: 100_000, Fee: 25_000},
+			{Instrument: stock.Instrument(), Name: stock.Name, At: now.Add(-1 * time.Hour), Side: portfolio.Sell, Quantity: 400, Price: 112_500, Fee: 15_000},
+			{Instrument: etf.Instrument(), Name: etf.Name, At: now.Add(-30 * time.Minute), Side: portfolio.Buy, Quantity: 100, Price: 7_030, Fee: 700},
+			{Instrument: hk.Instrument(), Name: hk.Name, At: now.Add(-15 * time.Minute), Side: portfolio.Buy, Quantity: 200, Price: 4_301_250, Fee: 125_000},
+		} {
+			if err := ledger.Upsert(trade); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a := stockDetailFixture(t)
+		a.portfolio.ledger = ledger
+		a.portfolio.revalue(now)
+		return a, ledger
+	}
+
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a, _ := newFixture(t)
+			d := a.market.detail
+			view := ui.NewTester(a.view, size[0], size[1])
+			click := func(label string) {
+				t.Helper()
+				if err := view.Click(label); err != nil {
+					t.Fatalf("click %q: %v\n%q", label, err, view.Texts())
+				}
+			}
+			w, h := float32(size[0]), float32(size[1])
+
+			btn, ok := view.AccessByRole(ui.RoleButton, "成交记录")
+			if !ok || btn.Disabled || btn.Offscreen || btn.Bounds.Y+btn.Bounds.H > h {
+				t.Fatalf("toolbar button 成交记录 unusable at %dx%d: %+v", size[0], size[1], btn)
+			}
+			click("成交记录")
+
+			dlg, ok := view.AccessByRole(ui.RoleDialog, "个股成交记录")
+			if !ok || dlg.Bounds.W > w || dlg.Bounds.H > h {
+				t.Fatalf("trade modal missing or oversized at %dx%d: %+v", size[0], size[1], dlg)
+			}
+			tbl, ok := view.AccessByRole(ui.RoleTable, "个股成交记录")
+			if !ok {
+				t.Fatalf("missing trade table inside modal: %q", view.Texts())
+			}
+			if !view.HasText("601288 · 共 2 笔成交（买入 1，卖出 1）") || !view.HasText("成交金额") {
+				t.Fatalf("missing summary or amount column: %q", view.Texts())
+			}
+			if !view.HasText("10000.00") || !view.HasText("4500.00") {
+				t.Fatalf("missing expected trade amounts: %q", view.Texts())
+			}
+			sellPos, sellOK := view.Find("4500.00")
+			buyPos, buyOK := view.Find("10000.00")
+			if !sellOK || !buyOK || sellPos.Y >= buyPos.Y {
+				t.Fatalf("expected newest trade first: sell=%+v (%v) buy=%+v (%v)", sellPos, sellOK, buyPos, buyOK)
+			}
+			if view.HasText("70.30") || view.HasText("86025.00") || view.HasText("512880") || view.HasText("00700.HK") {
+				t.Fatalf("other securities leaked into stock trade modal: %q", view.Texts())
+			}
+			if view.HasText("新增成交") || view.HasText("修改") || view.HasText("删除") {
+				t.Fatalf("read-only modal exposed write actions: %q", view.Texts())
+			}
+			for _, node := range view.AccessAll() {
+				if node.Role == ui.RoleMenuButton && strings.Contains(node.Name, "更多操作") {
+					t.Fatalf("read-only modal exposed row menu button: %+v", node)
+				}
+			}
+
+			click("关闭")
+			if d.tradesOpen || a.market.detail == nil {
+				t.Fatal("closing modal should return to stock detail")
+			}
+			click("成交记录")
+			if !d.tradesOpen {
+				t.Fatal("reopening modal failed")
+			}
+			view.Key(0, ui.KeyEscape)
+			if d.tradesOpen || a.market.detail == nil {
+				t.Fatal("Escape should close trade modal and keep stock detail open")
+			}
+
+			// Portfolio tab uses gold theme and also supports the read-only modal.
+			a.tab = portfolioTab
+			a.openStock(&a.portfolio.positions, stock)
+			view.Frame()
+			click("成交记录")
+			if !a.portfolio.positions.detail.tradesOpen || !view.HasText("4500.00") {
+				t.Fatalf("portfolio detail trade modal failed: %q", view.Texts())
+			}
+			a.resetMainOverlays()
+			if a.portfolio.positions.detail.tradesOpen {
+				t.Fatal("resetMainOverlays should close trade modal")
+			}
+			view.Frame()
+
+			// Empty state on a stock with no trades.
+			a.tab = marketTab
+			a.openStock(&a.market.stockBrowser, emptyStock)
+			view.Frame()
+			click("成交记录")
+			if !view.HasText("暂无该证券的成交记录") {
+				t.Fatalf("missing empty state in trade modal: %q", view.Texts())
+			}
+			click("关闭")
+
+			// ETF detail (no section tabs) has 成交记录 button and displays trade amount.
+			a.openStock(&a.market.stockBrowser, etf)
+			view.Frame()
+			click("成交记录")
+			if !view.HasText("512880 · 共 1 笔成交（买入 1，卖出 0）") || !view.HasText("70.30") {
+				t.Fatalf("missing ETF trade record: %q", view.Texts())
+			}
+			a.market.stockBrowser.closeStock()
+			if a.market.detail != nil {
+				t.Fatal("closeStock should clear detail")
+			}
+
+			// HK stock before live currency confirmation can still view recorded HKD trades.
+			a.openStock(&a.market.stockBrowser, market.Stock{Code: "00700.HK", Exchange: "HK", Name: "腾讯控股"})
+			view.Frame()
+			hkBtn, ok := view.AccessByRole(ui.RoleButton, "成交记录")
+			if !ok || hkBtn.Disabled {
+				t.Fatalf("HK 成交记录 should stay enabled before currency confirmation: %+v", hkBtn)
+			}
+			click("成交记录")
+			if tbl, ok := view.AccessByRole(ui.RoleTable, "个股成交记录"); ok && size[0] == minWindowWidth {
+				view.Scroll(tbl.Bounds.X+tbl.Bounds.W/2, tbl.Bounds.Y+tbl.Bounds.H/2, 240, 0)
+			}
+			if !view.HasText("430.125 港元") || !view.HasText("86025.00 港元") || !view.HasText("12.50 港元") {
+				t.Fatalf("missing HKD trade fields: %q", view.Texts())
+			}
+			_ = tbl
+		})
+	}
+
+	// Verify openLedger failure surfaces an actionable error in the toolbar without opening the modal.
+	t.Run("ledger error", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpHome, ".config"))
+		t.Setenv("APPDATA", filepath.Join(tmpHome, "AppData", "Roaming"))
+		path, err := portfolio.DefaultPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("{invalid json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		a := stockDetailFixture(t)
+		view := ui.NewTester(a.view, windowWidth, windowHeight)
+		if err := view.Click("成交记录"); err != nil {
+			t.Fatal(err)
+		}
+		if a.market.detail.tradesOpen || a.market.detail.actionError == nil || !view.HasText(a.market.detail.actionError.Error()) {
+			t.Fatalf("expected ledger open error in detail toolbar, got open=%v err=%v texts=%q",
+				a.market.detail.tradesOpen, a.market.detail.actionError, view.Texts())
+		}
+	})
+}
+
+func TestAlignTradeMarkers(t *testing.T) {
+	day0 := time.Date(2026, 11, 24, 0, 0, 0, 0, market.Beijing)
+	dayPoints := []chartPoint{
+		{bar: market.Bar{At: day0.AddDate(0, 0, -1), Close: 7.80}},
+		{bar: market.Bar{At: day0, Close: 7.90}},
+		{bar: market.Bar{At: day0.AddDate(0, 0, 1), Close: 8.00}},
+	}
+	inst := market.Instrument{Kind: market.StockKind, Code: "601288"}
+	// Unordered / newest-first input should sort chronologically per matched bar.
+	dayTrades := []portfolio.Trade{
+		{ID: 4, Instrument: inst, At: day0.Add(14*time.Hour + 10*time.Minute), Side: portfolio.Sell, Quantity: 400, Price: 80_500},
+		{ID: 3, Instrument: inst, At: day0.Add(9*time.Hour + 40*time.Minute), Side: portfolio.Buy, Quantity: 1000, Price: 78_500},
+		{ID: 2, Instrument: inst, At: day0.AddDate(0, 0, -1).Add(10 * time.Hour), Side: portfolio.Buy, Quantity: 500, Price: 77_000},
+		{ID: 1, Instrument: inst, At: day0.AddDate(0, 0, -4).Add(10 * time.Hour), Side: portfolio.Buy, Quantity: 200, Price: 75_000},
+	}
+
+	dayOverlay := alignTradeMarkers(dayPoints, dayChart, dayTrades)
+	if !dayOverlay.hasAny || !dayOverlay.hasBuy || !dayOverlay.hasSell {
+		t.Fatalf("expected buy and sell flags on day overlay: %+v", dayOverlay)
+	}
+	if len(dayOverlay.points[0].trades) != 1 || dayOverlay.points[0].trades[0].ID != 2 || !dayOverlay.points[0].hasBuy || dayOverlay.points[0].hasSell {
+		t.Fatalf("unexpected day[0] marker state: %+v", dayOverlay.points[0])
+	}
+	if len(dayOverlay.points[1].trades) != 2 || dayOverlay.points[1].trades[0].ID != 3 || dayOverlay.points[1].trades[1].ID != 4 || !dayOverlay.points[1].hasBuy || !dayOverlay.points[1].hasSell {
+		t.Fatalf("unexpected day[1] T+0 marker state: %+v", dayOverlay.points[1])
+	}
+	if len(dayOverlay.points[2].trades) != 0 {
+		t.Fatalf("unexpected day[2] markers: %+v", dayOverlay.points[2])
+	}
+
+	for _, period := range []int{fiveDayChart, weekChart, monthChart, fiveMinuteChart} {
+		if got := alignTradeMarkers(dayPoints, period, dayTrades); got.hasAny {
+			t.Fatalf("unsupported period %d should not align markers: %+v", period, got)
+		}
+	}
+
+	intraPoints := []chartPoint{
+		{bar: market.Bar{At: day0.Add(9*time.Hour + 30*time.Minute), Close: 7.80}},
+		{bar: market.Bar{At: day0.Add(10*time.Hour + 15*time.Minute), Close: 7.86}},
+		{bar: market.Bar{At: day0.Add(11*time.Hour + 30*time.Minute), Close: 7.88}},
+		{bar: market.Bar{At: day0.Add(13*time.Hour + 0*time.Minute), Close: 7.90}},
+		{bar: market.Bar{At: day0.Add(15*time.Hour + 0*time.Minute), Close: 7.95}},
+	}
+	intraTrades := []portfolio.Trade{
+		{ID: 10, Instrument: inst, At: day0.AddDate(0, 0, -1).Add(10*time.Hour + 15*time.Minute), Side: portfolio.Buy, Quantity: 100, Price: 78_000}, // wrong day
+		{ID: 11, Instrument: inst, At: day0.Add(9*time.Hour + 25*time.Minute), Side: portfolio.Buy, Quantity: 500, Price: 78_000},                     // pre-open -> index 0
+		{ID: 12, Instrument: inst, At: day0.Add(10*time.Hour + 15*time.Minute + 42*time.Second), Side: portfolio.Buy, Quantity: 300, Price: 78_600}, // exact minute ignoring seconds -> index 1
+		{ID: 13, Instrument: inst, At: day0.Add(11*time.Hour + 31*time.Minute), Side: portfolio.Sell, Quantity: 200, Price: 78_800},                   // midday break -> index 2
+		{ID: 14, Instrument: inst, At: day0.Add(12*time.Hour + 55*time.Minute), Side: portfolio.Buy, Quantity: 100, Price: 79_000},                    // midday break -> index 3
+		{ID: 15, Instrument: inst, At: day0.Add(15*time.Hour + 5*time.Minute), Side: portfolio.Sell, Quantity: 100, Price: 79_500},                    // post-close -> index 4
+		{ID: 16, Instrument: inst, At: day0.Add(16*time.Hour + 8*time.Minute), Side: portfolio.Sell, Quantity: 100, Price: 79_500},                    // HK CAS / after-hours -> index 4
+	}
+	intraOverlay := alignTradeMarkers(intraPoints, intradayChart, intraTrades)
+	if !intraOverlay.hasAny || !intraOverlay.hasBuy || !intraOverlay.hasSell {
+		t.Fatalf("expected buy and sell flags on intraday overlay: %+v", intraOverlay)
+	}
+	wantIDs := [][]uint64{{11}, {12}, {13}, {14}, {15, 16}}
+	for idx, want := range wantIDs {
+		got := intraOverlay.points[idx].trades
+		if len(got) != len(want) {
+			t.Fatalf("intraday point %d got %d trades, want %d: %+v", idx, len(got), len(want), got)
+		}
+		for j, id := range want {
+			if got[j].ID != id {
+				t.Fatalf("intraday point %d trade %d got ID=%d want %d", idx, j, got[j].ID, id)
+			}
+		}
+	}
+}
+
+func TestStockDetailTradeMarkersAtBothWindowSizes(t *testing.T) {
+	stock := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+	emptyStock := market.Stock{Code: "000001", Name: "平安银行", Exchange: "SZ"}
+	etf := market.Stock{Code: "512880", Name: "证券ETF", Exchange: "SH"}
+	hk := market.Stock{Code: "00700.HK", Name: "腾讯控股", Exchange: "HK", Currency: "HKD"}
+
+	newFixture := func(t *testing.T) (*app, time.Time, time.Time, time.Time) {
+		t.Helper()
+		a := stockDetailFixture(t)
+		d := a.market.detail
+		pts := d.chartSlot().value.points
+		d0 := pts[len(pts)-1].bar.At.In(market.Beijing)
+		d1 := pts[len(pts)-2].bar.At.In(market.Beijing)
+		d2 := pts[len(pts)-3].bar.At.In(market.Beijing)
+		dayStart := func(day time.Time) time.Time {
+			return time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, market.Beijing)
+		}
+		d0Start, d1Start, d2Start := dayStart(d0), dayStart(d1), dayStart(d2)
+
+		// Enrich intraday quote minutes for d0 to test exact minute match and 09:25 pre-open snap.
+		d.quote.value.Minutes = []market.MinuteQuote{
+			{At: d0Start.Add(9*time.Hour + 30*time.Minute), Price: 78_200, Average: 78_200},
+			{At: d0Start.Add(10*time.Hour + 15*time.Minute), Price: 79_000, Average: 78_600},
+			{At: d0Start.Add(13*time.Hour + 34*time.Minute), Price: 78_800, Average: 78_700},
+			{At: d0Start.Add(15*time.Hour + 0*time.Minute), Price: 78_900, Average: 78_750},
+		}
+
+		ledger, err := portfolio.Open(filepath.Join(t.TempDir(), "trades.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ledger.Close() })
+		trades := []portfolio.Trade{
+			// d2: >3 trades (3 buys + 1 sell) to verify aggregation in hover popup.
+			{Instrument: stock.Instrument(), Name: stock.Name, At: d2Start.Add(9*time.Hour + 35*time.Minute), Side: portfolio.Buy, Quantity: 100, Price: 77_000},
+			{Instrument: stock.Instrument(), Name: stock.Name, At: d2Start.Add(10*time.Hour + 5*time.Minute), Side: portfolio.Buy, Quantity: 200, Price: 78_000},
+			{Instrument: stock.Instrument(), Name: stock.Name, At: d2Start.Add(11*time.Hour + 5*time.Minute), Side: portfolio.Buy, Quantity: 300, Price: 79_000},
+			{Instrument: stock.Instrument(), Name: stock.Name, At: d2Start.Add(14*time.Hour + 20*time.Minute), Side: portfolio.Sell, Quantity: 100, Price: 80_000},
+			// d1: same-day Buy + Sell (做 T).
+			{Instrument: stock.Instrument(), Name: stock.Name, At: d1Start.Add(9*time.Hour + 40*time.Minute), Side: portfolio.Buy, Quantity: 1000, Price: 78_500},
+			{Instrument: stock.Instrument(), Name: stock.Name, At: d1Start.Add(14*time.Hour + 10*time.Minute), Side: portfolio.Sell, Quantity: 400, Price: 80_500},
+			// d0: intraday pre-open (09:25 -> snaps to 09:30) and exact minute (10:15:30 -> 10:15).
+			{Instrument: stock.Instrument(), Name: stock.Name, At: d0Start.Add(9*time.Hour + 25*time.Minute), Side: portfolio.Buy, Quantity: 500, Price: 78_200},
+			{Instrument: stock.Instrument(), Name: stock.Name, At: d0Start.Add(10*time.Hour + 15*time.Minute + 30*time.Second), Side: portfolio.Sell, Quantity: 200, Price: 79_200},
+			// ETF & HK trades.
+			{Instrument: etf.Instrument(), Name: etf.Name, At: d1Start.Add(10 * time.Hour), Side: portfolio.Buy, Quantity: 100, Price: 7_030},
+			{Instrument: hk.Instrument(), Name: hk.Name, At: d1Start.Add(11 * time.Hour), Side: portfolio.Buy, Quantity: 200, Price: 4_301_250},
+		}
+		for _, tr := range trades {
+			if err := ledger.Upsert(tr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a.portfolio.ledger = ledger
+		a.portfolio.revalue(d0Start.Add(15 * time.Hour))
+		return a, d0Start, d1Start, d2Start
+	}
+
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a, d0Start, _, _ := newFixture(t)
+			d := a.market.detail
+			view := ui.NewTester(a.view, size[0], size[1])
+			w, h := float32(size[0]), float32(size[1])
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 220)
+			}
+
+			// 1. Day K shows B 买入 / S 卖出 legend by default.
+			if !d.indicators.tradeMarkers || !view.HasText("B 买入") || !view.HasText("S 卖出") {
+				t.Fatalf("day K should display trade marker legends by default at %dx%d: ind=%v texts=%q", size[0], size[1], d.indicators.tradeMarkers, view.Texts())
+			}
+
+			slot := d.chartSlot()
+			dayData := slot.value
+			start, end := d.candleZoom.bounds(len(dayData.points))
+			visible := dayData
+			visible.points = visible.points[start:end]
+			d1Idx := len(visible.points) - 2
+			d2Idx := len(visible.points) - 3
+
+			dayPlot, ok := view.AccessByRole(ui.RoleImage, "日 K图")
+			if !ok {
+				t.Fatalf("day K chart missing at %dx%d", size[0], size[1])
+			}
+			hoverBar := func(plot ui.AccessInfo, data chartData, idx int) {
+				x := plot.Bounds.X + chartLeft + data.xAt(idx)*(plot.Bounds.W-chartLeft-chartRight)
+				y := plot.Bounds.Y + plot.Bounds.H*0.35
+				view.Move(x, y)
+			}
+
+			// Hover d1 (same-day Buy + Sell) -> popup shows individual trade rows inside bounds and description summarizes both.
+			hoverBar(dayPlot, visible, d1Idx)
+			if !view.HasText("买入 09:40") || !view.HasText("7.85 × 1000股") || !view.HasText("卖出 14:10") || !view.HasText("8.05 × 400股") {
+				t.Fatalf("day K hover popup missing T+0 trade rows at %dx%d: texts=%q", size[0], size[1], view.Texts())
+			}
+			if buyRect, ok := view.Find("7.85 × 1000股"); !ok || buyRect.X < 0 || buyRect.Y < 0 || buyRect.X+buyRect.W > w+1 || buyRect.Y+buyRect.H > h+1 {
+				t.Fatalf("day K trade popup row out of bounds at %dx%d: %+v", size[0], size[1], buyRect)
+			}
+			if img, ok := view.AccessByRole(ui.RoleImage, "日 K图"); !ok || !strings.Contains(img.Description, "买入 1000股@7.85") || !strings.Contains(img.Description, "卖出 400股@8.05") {
+				t.Fatalf("day K description missing trade summary at %dx%d: %+v", size[0], size[1], img)
+			}
+
+			// Hover d2 (>3 trades) -> popup aggregates per side.
+			hoverBar(dayPlot, visible, d2Idx)
+			if !view.HasText("买入 3笔") || !view.HasText("均7.83 × 600股") || !view.HasText("卖出 1笔") || !view.HasText("均8.00 × 100股") {
+				t.Fatalf("day K >3 trade bar did not aggregate cleanly at %dx%d: texts=%q", size[0], size[1], view.Texts())
+			}
+			view.Move(0, 0)
+
+			// 2. Toggle 买卖标识 off in 指标 popover -> legend, popup rows, and description summary vanish; 恢复默认 restores.
+			if err := view.Click("指标"); err != nil {
+				t.Fatalf("open indicator popover: %v", err)
+			}
+			clickIndicatorCheckbox(t, view, "买卖标识")
+			view.Key(0, ui.KeyEscape)
+			if d.indicators.tradeMarkers || view.HasText("B 买入") || view.HasText("S 卖出") {
+				t.Fatalf("unchecking 买卖标识 did not hide legends: ind=%v texts=%q", d.indicators.tradeMarkers, view.Texts())
+			}
+			hoverBar(dayPlot, visible, d1Idx)
+			if view.HasText("买入 09:40") || view.HasText("7.85 × 1000股") {
+				t.Fatalf("disabled trade markers still appeared in popup: %q", view.Texts())
+			}
+			if img, ok := view.AccessByRole(ui.RoleImage, "日 K图"); !ok || strings.Contains(img.Description, "买入 1000股") {
+				t.Fatalf("disabled trade markers still appeared in description: %+v", img)
+			}
+			view.Move(0, 0)
+
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, -100)
+			}
+			if err := view.Click("恢复默认"); err != nil {
+				t.Fatalf("click 恢复默认: %v", err)
+			}
+			if !d.indicators.tradeMarkers || !view.HasText("B 买入") || !view.HasText("S 卖出") {
+				t.Fatalf("恢复默认 did not restore 买卖标识: ind=%v texts=%q", d.indicators.tradeMarkers, view.Texts())
+			}
+
+			// 3. Intraday chart shows d0 markers including pre-open 09:25 snap to 09:30 and exact 10:15 match.
+			d.period = intradayChart
+			view.Frame()
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 100)
+			}
+			if !view.HasText("B 买入") || !view.HasText("S 卖出") {
+				t.Fatalf("intraday chart missing trade legends at %dx%d: texts=%q", size[0], size[1], view.Texts())
+			}
+			intraPlot, ok := view.AccessByRole(ui.RoleImage, "分时图")
+			if !ok {
+				t.Fatalf("intraday plot missing at %dx%d", size[0], size[1])
+			}
+			intra := intradayData(d.quote.value, d.stock.Code)
+			hoverBar(intraPlot, intra, 0)
+			if !view.HasText("买入 09:25") || !view.HasText("7.82 × 500股") {
+				t.Fatalf("intraday 09:30 hover missing snapped 09:25 trade at %dx%d: texts=%q", size[0], size[1], view.Texts())
+			}
+			hoverBar(intraPlot, intra, 1)
+			if !view.HasText("卖出") || !view.HasText("7.92 × 200股") {
+				t.Fatalf("intraday 10:15 hover missing exact trade at %dx%d: texts=%q", size[0], size[1], view.Texts())
+			}
+			view.Move(0, 0)
+
+			// 4. History replay dialog renders trade markers for the replayed date.
+			d.replayOpen = true
+			d.replayDate = d0Start.Format(time.DateOnly)
+			d.replay = marketRead[market.HistoryIntraday]{
+				at: d0Start.Add(15 * time.Hour),
+				value: market.HistoryIntraday{
+					Date:          d.replayDate,
+					PreviousClose: 78_000,
+					Points: []market.HistoryIntradayPoint{
+						{At: d0Start.Add(9*time.Hour + 30*time.Minute), Price: 78_200, Average: 78_200, Volume: 10000, Amount: 78200},
+						{At: d0Start.Add(10*time.Hour + 15*time.Minute), Price: 79_000, Average: 78_600, Volume: 12000, Amount: 94800},
+					},
+				},
+			}
+			view.Frame()
+			replayPlot, ok := view.AccessByRole(ui.RoleImage, "历史分时图 "+d.replayDate)
+			if !ok {
+				t.Fatalf("history replay chart missing at %dx%d", size[0], size[1])
+			}
+			replay := intradayData(market.Quote{PreviousClose: 78_000, Minutes: []market.MinuteQuote{
+				{At: d0Start.Add(9*time.Hour + 30*time.Minute), Price: 78_200},
+				{At: d0Start.Add(10*time.Hour + 15*time.Minute), Price: 79_000},
+			}}, d.stock.Code)
+			hoverBar(replayPlot, replay, 0)
+			if !view.HasText("买入 09:25") || !view.HasText("7.82 × 500股") {
+				t.Fatalf("history replay hover missing 09:25 trade at %dx%d: texts=%q", size[0], size[1], view.Texts())
+			}
+			d.replayOpen = false
+			view.Move(0, 0)
+
+			// 5. Stock with no trades shows no trade marker legends.
+			a.openStock(&a.market.stockBrowser, emptyStock)
+			a.market.detail.chartSlot().value = dayData
+			view.Frame()
+			if view.HasText("B 买入") || view.HasText("S 卖出") {
+				t.Fatalf("stock without trades should not show B/S legends: %q", view.Texts())
+			}
+
+			// 6. ETF and unconfirmed-currency HK stock both display markers.
+			a.openStock(&a.market.stockBrowser, etf)
+			a.market.detail.chartSlot().value = dayData
+			view.Frame()
+			if !view.HasText("B 买入") {
+				t.Fatalf("ETF chart missing trade marker legend: %q", view.Texts())
+			}
+
+			a.openStock(&a.market.stockBrowser, market.Stock{Code: "00700.HK", Exchange: "HK", Name: "腾讯控股"})
+			a.market.detail.chartSlot().value = dayData
+			view.Frame()
+			if !view.HasText("B 买入") {
+				t.Fatalf("HK chart before currency confirmation missing trade marker legend: %q", view.Texts())
+			}
+		})
+	}
+}
+
+func TestStockDetailIntradayKeepsPeriodTabsVisible(t *testing.T) {
+	for _, size := range [][2]int{{windowWidth, windowHeight}, {720, windowHeight}, {minWindowWidth, minWindowHeight}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			a := stockDetailFixture(t)
+			d := a.market.detail
+			daySlot := d.chartSlot().value
+			lastDay := daySlot.points[len(daySlot.points)-1].bar.At.In(market.Beijing)
+			dayDate := lastDay.Format(time.DateOnly)
+			dayStart := time.Date(lastDay.Year(), lastDay.Month(), lastDay.Day(), 0, 0, 0, 0, market.Beijing)
+
+			d.quoteMeta = marketRead[market.QuoteMeta]{
+				at: lastDay,
+				value: market.QuoteMeta{
+					VolumeRatio:    floatPtr(1.35),
+					PE:             floatPtr(6.42),
+					PB:             floatPtr(0.78),
+					TotalMarketCap: floatPtr(2.6e12),
+				},
+			}
+			d.quote.value.Minutes = []market.MinuteQuote{
+				{At: dayStart.Add(9*time.Hour + 30*time.Minute), Price: 78_200, Average: 78_200},
+				{At: dayStart.Add(10*time.Hour + 30*time.Minute), Price: 78_500, Average: 78_350},
+				{At: dayStart.Add(13*time.Hour + 34*time.Minute), Price: 78_800, Average: 78_550},
+				{At: dayStart.Add(15*time.Hour + 0*time.Minute), Price: 78_900, Average: 78_650},
+			}
+			d.quote.value.OrderBook = &market.OrderBook{
+				At: lastDay,
+				Buy: [5]market.OrderLevel{
+					{Price: 78_800, Volume: 120_000},
+					{Price: 78_700, Volume: 90_000},
+					{Price: 78_600, Volume: 70_000},
+					{Price: 78_500, Volume: 50_000},
+					{Price: 78_400, Volume: 40_000},
+				},
+				Sell: [5]market.OrderLevel{
+					{Price: 78_900, Volume: 110_000},
+					{Price: 79_000, Volume: 80_000},
+					{Price: 79_100, Volume: 60_000},
+					{Price: 79_200, Volume: 45_000},
+					{Price: 79_300, Volume: 35_000},
+				},
+			}
+			d.dailyFlow = marketRead[[]market.FundDailyPoint]{
+				at:    lastDay,
+				value: []market.FundDailyPoint{{Date: dayDate, MainNetIn: 125_000_000}},
+			}
+			inVal, outVal := 1_970_000_000.0, 1_845_000_000.0
+			d.fund = marketRead[market.FundAnalysis]{
+				at: lastDay,
+				value: market.FundAnalysis{
+					Intraday: []market.FundIntradayPoint{
+						{Time: "09:30", Date: dayDate, MainNetInflow: 30_000_000},
+						{Time: "15:00", Date: dayDate, MainNetInflow: 125_000_000, MainInflow: &inVal, MainOutflow: &outVal},
+					},
+					Daily: []market.FundDailyPoint{{Date: dayDate, MainNetIn: 125_000_000}},
+				},
+			}
+
+			view := ui.NewTester(a.view, size[0], size[1])
+			w, h := float32(size[0]), float32(size[1])
+			if size[0] == minWindowWidth {
+				view.Scroll(w/2, h-30, 0, 180)
+			}
+
+			assertTabVisible := func(label string) ui.AccessInfo {
+				t.Helper()
+				tab, ok := view.AccessByRole(ui.RoleTab, label)
+				if !ok || tab.Offscreen || tab.Bounds.W <= 0 || tab.Bounds.H <= 0 ||
+					tab.Bounds.Y < 0 || tab.Bounds.Y+tab.Bounds.H > h-spaceXL {
+					t.Fatalf("period tab %q not visible at %dx%d: ok=%v tab=%+v", label, size[0], size[1], ok, tab)
+				}
+				return tab
+			}
+
+			beforeIntraday := assertTabVisible("分时")
+			assertTabVisible("日 K")
+
+			if err := view.Click("分时"); err != nil {
+				t.Fatalf("click 分时 at %dx%d: %v", size[0], size[1], err)
+			}
+			if d.period != intradayChart {
+				t.Fatalf("period=%v at %dx%d, want intradayChart", d.period, size[0], size[1])
+			}
+			intraPlot, ok := view.AccessByRole(ui.RoleImage, "分时图")
+			if !ok {
+				t.Fatalf("intraday chart missing at %dx%d: texts=%q", size[0], size[1], view.Texts())
+			}
+			if !view.HasText("五档") {
+				t.Fatalf("order book missing after switching to intraday at %dx%d: texts=%q", size[0], size[1], view.Texts())
+			}
+			if size[0] == windowWidth {
+				if intraPlot.Bounds.Y+intraPlot.Bounds.H > h-spaceXL {
+					t.Fatalf("intraday plot bottom overflows default window: %+v", intraPlot.Bounds)
+				}
+				if obTabs, ok := view.AccessByRole(ui.RoleTabList, "盘口口径"); !ok || obTabs.Bounds.Y+obTabs.Bounds.H > h-spaceXL {
+					t.Fatalf("order book overflows default window: %+v", obTabs)
+				}
+			}
+
+			afterIntraday := assertTabVisible("分时")
+			assertTabVisible("日 K")
+			if afterIntraday.Bounds.Y != beforeIntraday.Bounds.Y {
+				t.Fatalf("period bar shifted vertically on intraday switch at %dx%d: before=%v after=%v",
+					size[0], size[1], beforeIntraday.Bounds.Y, afterIntraday.Bounds.Y)
+			}
+
+			if err := view.Click("日 K"); err != nil {
+				t.Fatalf("click 日 K without scrolling after intraday at %dx%d: %v", size[0], size[1], err)
+			}
+			if d.period != dayChart {
+				t.Fatalf("period=%v at %dx%d, want dayChart", d.period, size[0], size[1])
 			}
 		})
 	}

@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	menuBarWidth        = 270
-	menuBarMaxHeight    = 480
-	menuBarButtonHeight = 30
-	menuBarChangeWidth  = 68
+	menuBarWidth          = 270
+	menuBarMaxHeight      = 480
+	menuBarTradeMinHeight = 370
+	menuBarButtonHeight   = 30
+	menuBarChangeWidth    = 68
 )
 
 func (a *app) menuBarView(c *ui.Context) {
@@ -39,7 +40,11 @@ func (a *app) menuBarView(c *ui.Context) {
 	}
 	showHoldings := len(positions) > 0 || p.ledgerError != ""
 	showFavorites := len(favorites) > 0 || a.market.watchError != nil
-	ui.Column(c).Fill().Padding(spaceMD).Gap(spaceSM).Children(func() {
+	root := ui.Column(c).Fill().Padding(spaceMD).Gap(spaceSM)
+	if m.trading {
+		root.MinHeight(menuBarTradeMinHeight)
+	}
+	root.Children(func() {
 		a.menuBarOverview(c, currencies)
 		if showHoldings || showFavorites {
 			ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Gap(spaceSM).Scrollbars(false).Children(func() {
@@ -90,6 +95,9 @@ func (a *app) menuBarView(c *ui.Context) {
 				}
 			})
 		}
+		if m.tradeError != "" {
+			menuBarError(c, m.tradeError)
+		}
 		if m.preferenceError != nil {
 			menuBarError(c, m.preferenceError.Error())
 		}
@@ -102,6 +110,7 @@ func (a *app) menuBarView(c *ui.Context) {
 			}
 		})
 	})
+	a.menuBarTradeModal(c)
 }
 
 func (a *app) menuBarOverview(c *ui.Context, currencies []string) {
@@ -522,4 +531,86 @@ func attachMenuBarRowDrag[T any](row ui.Element, t *ui.Theme, index int, makePay
 
 func menuBarError(c *ui.Context, text string) {
 	errorLabel(c, strings.ReplaceAll(text, "\n", " ")).SingleLine().Ellipsis("…").Tooltip(text)
+}
+
+func (a *app) menuBarTradeModal(c *ui.Context) {
+	m := &a.menuBar
+	if !m.trading {
+		return
+	}
+	f := &m.tradeForm
+	theme := c.Theme()
+	busy := f.lookup.busy()
+	security := a.resolveTradeSecurityFor(f, a.localTradeSecurities())
+	name := a.portfolio.instrumentName(security.Instrument, security.name)
+	code := security.Code
+	quote := a.knownQuote(security.Instrument, nil)
+	if latest := quote.Latest(); latest.Price > 0 {
+		currency := security.Instrument.CurrencyCode()
+		if currency == "" {
+			currency = quote.Currency
+		}
+		code += " · 现价 " + menuBarPrice(portfolio.Yuan(latest.Price), currency)
+	}
+	unit := tradePriceUnit(security)
+	priceLabel := "成交价（" + unit + "）"
+	_, height := c.Size()
+	cardW := float32(menuBarWidth - 2*spaceSM)
+	innerW := cardW - 2*spaceMD
+	cancel, submit := false, false
+	ui.Modal(c, &m.trading, func() {
+		ui.Column(c).Key("menu-trade").Width(innerW).Gap(spaceSM).Children(func() {
+			ui.Text(c, "新增成交").FontSize(16).Bold().Role(ui.RoleHeading)
+			ui.Column(c).FillWidth().Gap(2).Padding(6, spaceSM).Radius(spaceSM).
+				Background(portfolioTheme.table).Border(1, theme.Border).Children(func() {
+				ui.Text(c, name).FontWeight(600).SingleLine().Ellipsis("…").Tooltip(name)
+				ui.Text(c, code).FontSize(11).TextColor(theme.TextMuted).SingleLine().Ellipsis("…").
+					FontFeatures("tnum").Tooltip(code)
+			})
+			ui.Scroll(c).FillWidth().MaxHeight(max(float32(100), height-156)).Gap(spaceSM).Scrollbars(false).Disabled(busy).Children(func() {
+				ui.Field(c, "方向", func() {
+					ui.RadioGroup(c, func() {
+						ui.Radio(c, &f.side, portfolio.Buy, buyLabel).MinHeight(fieldHeight)
+						ui.Radio(c, &f.side, portfolio.Sell, sellLabel).MinHeight(fieldHeight)
+					}).Row().Gap(spaceMD).Label("方向")
+				}).FillWidth()
+				ui.Field(c, "数量（股 / 份）", func() {
+					if ui.TextInput(c, &f.quantity).Label("数量（股 / 份）").Placeholder("正整数").
+						MinHeight(fieldHeight).FillWidth().AutoFocus().Submitted() {
+						submit = true
+					}
+				}).FillWidth()
+				ui.Field(c, priceLabel, func() {
+					if ui.TextInput(c, &f.price).Label(priceLabel).
+						MinHeight(fieldHeight).FillWidth().Submitted() {
+						submit = true
+					}
+				}).FillWidth()
+				if f.err != "" {
+					errorLabel(c, f.err)
+				} else if busy {
+					statusLabel(c, "正在核对港股交易币种…")
+				}
+			})
+			ui.Row(c).FillWidth().Gap(spaceSM).Justify(ui.End).Children(func() {
+				if secondaryAction(c, "取消").MinHeight(menuBarButtonHeight).Height(menuBarButtonHeight).
+					Radius(menuBarButtonHeight / 2).Clicked() {
+					cancel = true
+				}
+				if primaryAction(c, "保存成交").MinHeight(menuBarButtonHeight).Height(menuBarButtonHeight).
+					Radius(menuBarButtonHeight / 2).Disabled(busy).Clicked() {
+					submit = true
+				}
+			})
+		})
+	}).Label("新增成交").Padding(spaceMD).Radius(cardRadius).
+		MaxWidth(cardW).MaxHeight(max(float32(160), height-2*spaceSM)).
+		Background(theme.Surface).Border(1, theme.Border)
+	if cancel || !m.trading {
+		a.closeMenuBarTrade()
+		return
+	}
+	if submit && !busy {
+		a.saveMenuBarTrade()
+	}
 }

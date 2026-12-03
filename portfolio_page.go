@@ -87,6 +87,36 @@ func (a *app) openStockTrade(d *stockDetail) {
 	d.actionError = a.startTrade(d.stock.Instrument(), d.stock.Name)
 }
 
+func (p *portfolioPage) stockTrades(instrument market.Instrument) []portfolio.Trade {
+	if p.ledger == nil {
+		return nil
+	}
+	var matched []portfolio.Trade
+	for _, trade := range slices.Backward(p.ledger.Trades()) {
+		if sameSecurity(trade.Instrument, instrument) {
+			matched = append(matched, trade)
+		}
+	}
+	return matched
+}
+
+func (a *app) openStockTrades(d *stockDetail) {
+	p := &a.portfolio
+	d.notice = ""
+	if err := p.openLedger(); err != nil {
+		d.actionError = err
+		return
+	}
+	p.revalue(time.Now())
+	if p.ledgerError != "" {
+		d.actionError = errors.New(p.ledgerError)
+		return
+	}
+	d.actionError = nil
+	d.tradesTable = ui.ListState{}
+	d.tradesOpen = true
+}
+
 func (a *app) openListTrade(b *stockBrowser, instrument market.Instrument, name string) {
 	b.notice = ""
 	b.actionError = a.startTrade(instrument, name)
@@ -394,6 +424,7 @@ type tradeForm struct {
 	err                      string
 	selected                 tradeSecurity
 	lookup                   marketRead[market.Stock]
+	cancelLookup             context.CancelFunc
 	searchQuery              string
 	search                   marketRead[[]market.Stock]
 	cancelSearch             context.CancelFunc
@@ -408,25 +439,39 @@ func (f *tradeForm) resetSearch(query string) {
 	f.search = marketRead[[]market.Stock]{}
 }
 
-func (p *portfolioPage) editTrade(trade portfolio.Trade) {
+func (f *tradeForm) resetLookup() {
+	if f.cancelLookup != nil {
+		f.cancelLookup()
+		f.cancelLookup = nil
+	}
+	f.lookup = marketRead[market.Stock]{}
+}
+
+func newTradeForm(trade portfolio.Trade) tradeForm {
 	if trade.Side == "" {
 		trade.Side = portfolio.Buy
 	}
-	p.form.resetSearch("")
-	p.form = tradeForm{
+	f := tradeForm{
 		id: trade.ID, side: trade.Side,
 		code:     trade.Instrument.Code,
 		selected: tradeSecurity{trade.Instrument, trade.Name},
 	}
 	if trade.Instrument.Kind == market.ETFKind {
-		p.form.name, p.form.selected.name = trade.Name, ""
+		f.name, f.selected.name = trade.Name, ""
 	}
 	if trade.ID != 0 {
-		p.form.at = trade.At.In(market.Beijing).Format(time.DateTime)
-		p.form.quantity = strconv.FormatInt(trade.Quantity, 10)
-		p.form.price = priceText(portfolio.Yuan(trade.Price))
-		p.form.fee = portfolio.Yuan(trade.Fee).FloatString(2)
+		f.at = trade.At.In(market.Beijing).Format(time.DateTime)
+		f.quantity = strconv.FormatInt(trade.Quantity, 10)
+		f.price = priceText(portfolio.Yuan(trade.Price))
+		f.fee = portfolio.Yuan(trade.Fee).FloatString(2)
 	}
+	return f
+}
+
+func (p *portfolioPage) editTrade(trade portfolio.Trade) {
+	p.form.resetSearch("")
+	p.form.resetLookup()
+	p.form = newTradeForm(trade)
 	p.editing = true
 }
 
@@ -465,8 +510,11 @@ func (f *tradeForm) chooseSecurity(security tradeSecurity) {
 }
 
 func (a *app) resolveTradeSecurity(locals map[string]tradeSecurity) tradeSecurity {
+	return a.resolveTradeSecurityFor(&a.portfolio.form, locals)
+}
+
+func (a *app) resolveTradeSecurityFor(f *tradeForm, locals map[string]tradeSecurity) tradeSecurity {
 	p := &a.portfolio
-	f := &p.form
 	parsed := market.SecurityByCode(f.code)
 	code := parsed.Code
 	if code == "" {
@@ -537,14 +585,18 @@ func (f tradeForm) trade(security tradeSecurity) (portfolio.Trade, error) {
 }
 
 func (a *app) saveTrade() bool {
+	return a.saveTradeForm(&a.portfolio.form, &a.portfolio.editing, nil)
+}
+
+func (a *app) saveTradeForm(f *tradeForm, active *bool, onDone func()) bool {
 	p := &a.portfolio
-	security := a.resolveTradeSecurity(a.localTradeSecurities())
+	security := a.resolveTradeSecurityFor(f, a.localTradeSecurities())
 	isHK := market.StockByCode(security.Code).Exchange == "HK"
-	if isHK && p.form.id == 0 {
+	if isHK && f.id == 0 {
 		for _, previous := range slices.Backward(p.ledger.Trades()) {
 			if previous.Instrument.Code == security.Code {
 				if market.ValidCurrency(security.Currency) && security.Currency != previous.Instrument.Currency {
-					p.form.err = "证券交易币种与历史成交不一致"
+					f.err = "证券交易币种与历史成交不一致"
 					return false
 				}
 				security.Instrument = previous.Instrument
@@ -556,33 +608,38 @@ func (a *app) saveTrade() bool {
 		}
 	}
 	if isHK && !market.ValidCurrency(security.Currency) {
-		if a.window == nil || p.form.lookup.busy() {
+		if a.window == nil || f.lookup.busy() {
 			return false
 		}
-		p.form.err = ""
+		f.err = ""
 		scope, cancel := context.WithCancel(a.ctx)
-		readMarket(a, scope, &p.form.lookup, func(ctx context.Context) (market.Stock, error) {
+		f.cancelLookup = cancel
+		readMarket(a, scope, &f.lookup, func(ctx context.Context) (market.Stock, error) {
 			return a.data.HongKongStock(ctx, security.Code)
 		}, func() {
+			f.cancelLookup = nil
 			defer cancel()
-			if !p.editing || market.SecurityByCode(p.form.code).Code != security.Code {
+			if !*active || market.SecurityByCode(f.code).Code != security.Code {
 				return
 			}
-			if err := p.form.lookup.err; err != nil {
-				p.form.err = err.Error()
+			if err := f.lookup.err; err != nil {
+				f.err = err.Error()
 			} else {
-				stock := p.form.lookup.value
+				stock := f.lookup.value
 				security.Currency = stock.Currency
 				if security.name == "" {
 					security.name = stock.Name
 				}
-				p.form.selected = security
-				a.saveTrade()
+				f.selected = security
+				a.saveTradeForm(f, active, onDone)
+			}
+			if onDone != nil {
+				onDone()
 			}
 		})
 		return false
 	}
-	trade, err := p.form.trade(security)
+	trade, err := f.trade(security)
 	if err == nil && trade.ID == 0 {
 		var rate portfolio.FeeRate
 		rate, err = a.settings.readRate()
@@ -599,11 +656,12 @@ func (a *app) saveTrade() bool {
 		err = p.ledger.Upsert(trade)
 	}
 	if err != nil {
-		p.form.err = err.Error()
+		f.err = err.Error()
 		return false
 	}
-	p.editing = false
-	p.form.resetSearch("")
+	*active = false
+	f.resetSearch("")
+	f.resetLookup()
 	p.historyError = ""
 	a.refreshPortfolio()
 	return true

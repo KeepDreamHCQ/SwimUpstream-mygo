@@ -358,6 +358,7 @@ func (p *stockBrowser) closeStock() {
 		p.detail.replayOpen = false
 		p.detail.boardOpen = false
 		p.detail.seatOpen = false
+		p.detail.tradesOpen = false
 		p.returned = true
 		p.detail = nil
 	}

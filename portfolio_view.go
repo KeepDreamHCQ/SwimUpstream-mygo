@@ -579,6 +579,16 @@ func (a *app) tradeHistory(c *ui.Context) {
 	}
 }
 
+func tradePriceUnit(security tradeSecurity) string {
+	if !market.IsHongKong(security.Code) {
+		return "元"
+	}
+	if security.Currency != "" {
+		return market.CurrencyUnit(security.Currency)
+	}
+	return "交易币种"
+}
+
 func (a *app) tradeEditor(c *ui.Context) bool {
 	p := &a.portfolio
 	if !p.editing {
@@ -600,7 +610,7 @@ func (a *app) tradeEditor(c *ui.Context) bool {
 				var security tradeSecurity
 				ui.Row(c).FillWidth().Gap(spaceSM).Children(func() {
 					a.tradeSecurityField(c, f, locals).Grow(2).Basis(0).MinWidth(0)
-					security = a.resolveTradeSecurity(locals)
+					security = a.resolveTradeSecurityFor(f, locals)
 					if security.Kind == market.ETFKind {
 						placeholder := security.name
 						if placeholder == "" {
@@ -618,13 +628,7 @@ func (a *app) tradeEditor(c *ui.Context) bool {
 						}).Grow(1).Basis(0).MinWidth(0)
 					}
 				})
-				unit := "元"
-				if market.IsHongKong(security.Code) {
-					unit = "交易币种"
-					if security.Currency != "" {
-						unit = market.CurrencyUnit(security.Currency)
-					}
-				}
+				unit := tradePriceUnit(security)
 				ui.Row(c).FillWidth().Gap(spaceSM).Children(func() {
 					ui.Field(c, "方向", func() {
 						ui.RadioGroup(c, func() {
@@ -661,6 +665,7 @@ func (a *app) tradeEditor(c *ui.Context) bool {
 	}).Label(title).Padding(spaceLG).Radius(dialogRadius).Background(c.Theme().Surface).Border(1, c.Theme().Border)
 	if !p.editing {
 		f.resetSearch("")
+		f.resetLookup()
 	}
 	return saved
 }

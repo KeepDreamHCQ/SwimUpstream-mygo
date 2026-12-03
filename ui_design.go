@@ -49,6 +49,8 @@ var (
 	chartPriceLine         = ui.Hex("#A9C7F2")
 	chartBandColor         = ui.Hex("#88D8D1")
 	chartIndexLine         = ui.Hex("#F29BC0")
+	chartTradeBuyFill      = ui.RGB(statusGainFill.R, statusGainFill.G, statusGainFill.B)
+	chartTradeSellFill     = ui.RGB(statusLossFill.R, statusLossFill.G, statusLossFill.B)
 )
 
 func (a *app) screenTheme() screenTheme {

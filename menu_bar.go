@@ -37,10 +37,13 @@ type menuBar struct {
 	preferences       menuBarPreferences
 	preferencesLoaded bool
 	preferenceError   error
-	favoriteError   error
-	status          statusBarSettings
-	statusRender    statusBarRender
-	statusTip       string
+	favoriteError     error
+	trading           bool
+	tradeForm         tradeForm
+	tradeError        string
+	status            statusBarSettings
+	statusRender      statusBarRender
+	statusTip         string
 
 	quotes     map[market.Instrument]quoteResult
 	refreshing bool
@@ -206,11 +209,13 @@ func (a *app) resetMainOverlays() {
 	a.settings.stopRecognition()
 	a.portfolio.editing = false
 	a.portfolio.form.resetSearch("")
+	a.portfolio.form.resetLookup()
 	a.portfolio.confirmDelete = false
 	for _, b := range []*stockBrowser{&a.market.stockBrowser, &a.favorites, &a.portfolio.positions} {
 		b.alerts.editingAlerts = false
 		if b.detail != nil {
 			b.detail.editingAlerts = false
+			b.detail.tradesOpen = false
 		}
 	}
 }
@@ -255,23 +260,45 @@ func (a *app) openFavoriteFromMenuBar(stock market.Stock, index int) *stockDetai
 }
 
 func (a *app) openTradeFromMenuBar(instrument market.Instrument, name string) {
-	p := &a.portfolio
-	a.resetMainOverlays()
-	a.tab = portfolioTab
-	p.showHistory = false
-	p.positions.closeStock()
-	p.positions.returned = false
+	m, p := &a.menuBar, &a.portfolio
+	m.tradeError = ""
 	if err := p.openLedger(); err != nil {
 		p.ledgerError = err.Error()
-		a.showMainWindow()
+		m.tradeError = err.Error()
+		m.invalidate()
 		return
 	}
 	p.revalue(time.Now())
-	if p.ledgerError == "" {
-		p.editTrade(portfolio.Trade{Instrument: instrument, Name: name, Side: portfolio.Buy})
-		a.loadLocalStocks()
+	if p.ledgerError != "" {
+		m.tradeError = p.ledgerError
+		m.invalidate()
+		return
 	}
-	a.showMainWindow()
+	m.tradeForm.resetSearch("")
+	m.tradeForm.resetLookup()
+	m.tradeForm = newTradeForm(portfolio.Trade{Instrument: instrument, Name: name, Side: portfolio.Buy})
+	m.trading = true
+	a.loadLocalStocks()
+	m.invalidate()
+}
+
+func (a *app) closeMenuBarTrade() {
+	m := &a.menuBar
+	m.tradeForm.resetSearch("")
+	m.tradeForm.resetLookup()
+	m.tradeForm = tradeForm{}
+	m.trading = false
+	m.invalidate()
+}
+
+func (a *app) saveMenuBarTrade() bool {
+	m := &a.menuBar
+	saved := a.saveTradeForm(&m.tradeForm, &m.trading, m.invalidate)
+	if saved {
+		m.tradeForm = tradeForm{}
+	}
+	m.invalidate()
+	return saved
 }
 
 func (a *app) openHoldingAlertFromMenuBar(row portfolio.Row) {
@@ -338,6 +365,8 @@ func (a *app) toggleMenuBarPanel(opts mygo.FlyoutOptions, fromWindow bool) {
 		if m.panel == panel {
 			m.panel = nil
 			m.panelFromWindow = false
+			m.tradeError = ""
+			a.closeMenuBarTrade()
 		}
 	})
 }
@@ -350,6 +379,7 @@ func (m *menuBar) invalidate() {
 
 func (a *app) refreshFavoritesAndPortfolio() {
 	a.menuBar.favoriteError = nil
+	a.menuBar.tradeError = ""
 	a.openWatch()
 	a.refreshListQuotes(holdingQuotes | favoriteQuotes | statusBarQuotes)
 }

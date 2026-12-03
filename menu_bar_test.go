@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -603,6 +604,7 @@ func TestMenuBarNavigationAndContextMenu(t *testing.T) {
 	}
 
 	// Right-clicking holdings (ETF & HKD) offers 新增成交 and 提醒; favorites also offer 删除.
+	// Choosing 新增成交 stays inside the status bar flyout without opening or altering the main window.
 	for _, tc := range []struct {
 		currency   string
 		target     string
@@ -615,6 +617,9 @@ func TestMenuBarNavigationAndContextMenu(t *testing.T) {
 		{"HKD", hkd.Name, hkd.Instrument(), "成交价（港元）", false, []string{"新增成交", "提醒"}},
 		{"CNY", fav.Name, fav.Instrument(), "成交价（元）", false, []string{"新增成交", "提醒", "删除"}},
 	} {
+		a.tab = marketTab
+		a.portfolio.editing = false
+		a.portfolio.positions.closeStock()
 		if a.portfolio.currency != tc.currency {
 			for _, label := range []string{a.portfolio.currency, tc.currency} {
 				if err := menu.Click(label); err != nil {
@@ -631,29 +636,282 @@ func TestMenuBarNavigationAndContextMenu(t *testing.T) {
 		if err := menu.ChooseMenuItem("新增成交"); err != nil {
 			t.Fatal(err)
 		}
-		if a.tab != portfolioTab || !a.portfolio.editing || a.portfolio.form.side != portfolio.Buy || a.portfolio.form.code != tc.instrument.Code {
-			t.Fatalf("trade form state for %s: tab=%d editing=%v form=%+v", tc.target, a.tab, a.portfolio.editing, a.portfolio.form)
+		if a.tab != marketTab || a.portfolio.editing ||
+			!a.menuBar.trading || a.menuBar.tradeForm.side != portfolio.Buy || a.menuBar.tradeForm.code != tc.instrument.Code {
+			t.Fatalf("status bar trade form state for %s: tab=%d mainEditing=%v menuTrading=%v form=%+v",
+				tc.target, a.tab, a.portfolio.editing, a.menuBar.trading, a.menuBar.tradeForm)
 		}
-		for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
-			main.SetSize(size[0], size[1])
-			main.Frame()
-			if field, ok := main.AccessByRole(ui.RoleTextField, tc.priceField); !ok || field.Bounds.H < fieldHeight {
-				t.Fatalf("missing %s for %s at %v: %+v", tc.priceField, tc.target, size, field)
+		menu.Frame()
+		if dialog, ok := menu.AccessByRole(ui.RoleDialog, "新增成交"); !ok || dialog.Offscreen ||
+			dialog.Bounds.X+dialog.Bounds.W > menuBarWidth || dialog.Bounds.Y+dialog.Bounds.H > menuBarMaxHeight {
+			t.Fatalf("status bar trade overlay dialog missing or out of bounds for %s: %+v", tc.target, dialog)
+		}
+		if !menu.HasText("总市值") || !menu.HasText("浮动盈亏") {
+			t.Fatalf("underlying status bar overview should stay rendered beneath trade modal for %s: %q", tc.target, menu.Texts())
+		}
+		if _, ok := menu.AccessByRole(ui.RoleHeading, "新增成交"); !ok || !menu.HasText(tc.target) || !menu.HasText(tc.instrument.Code) {
+			t.Fatalf("status bar trade form header missing for %s: %q", tc.target, menu.Texts())
+		}
+		for _, radio := range []string{buyLabel, sellLabel} {
+			if r, ok := menu.AccessByRole(ui.RoleRadio, radio); !ok || r.Offscreen {
+				t.Fatalf("missing radio %s for %s: %+v", radio, tc.target, r)
 			}
-			if _, hasNameInput := main.AccessByRole(ui.RoleTextField, "证券简称"); hasNameInput != tc.isETF {
-				t.Fatalf("ETF name input=%v for %s, want %v", hasNameInput, tc.target, tc.isETF)
+		}
+		for _, fieldLabel := range []string{"数量（股 / 份）", tc.priceField} {
+			field, ok := menu.AccessByRole(ui.RoleTextField, fieldLabel)
+			if !ok || field.Offscreen || field.Bounds.H < fieldHeight || field.Bounds.X+field.Bounds.W > menuBarWidth {
+				t.Fatalf("invalid field %s for %s: %+v", fieldLabel, tc.target, field)
+			}
+		}
+		if _, hasNameInput := menu.AccessByRole(ui.RoleTextField, "证券简称"); hasNameInput {
+			t.Fatalf("compact status bar form should not show 证券简称 input for %s", tc.target)
+		}
+		if _, hasSearch := menu.AccessByRole(ui.RoleComboBox, tradeSecurityLabel); hasSearch {
+			t.Fatalf("compact status bar form should not show security search box for %s", tc.target)
+		}
+		for _, btn := range []string{"取消", "保存成交"} {
+			b, ok := menu.AccessByRole(ui.RoleButton, btn)
+			if !ok || b.Offscreen || b.Bounds.X+b.Bounds.W > menuBarWidth || b.Bounds.Y+b.Bounds.H > menuBarMaxHeight {
+				t.Fatalf("button %s out of bounds for %s: %+v", btn, tc.target, b)
 			}
 		}
 		before := len(a.portfolio.ledger.Trades())
-		a.portfolio.form.quantity, a.portfolio.form.price = "100", "12"
-		main.Frame()
-		if err := main.Click("保存成交"); err != nil {
+		a.menuBar.tradeForm.quantity, a.menuBar.tradeForm.price = "100", "12"
+		menu.Frame()
+		if err := menu.Click("保存成交"); err != nil {
 			t.Fatal(err)
+		}
+		if _, open := menu.AccessByRole(ui.RoleDialog, "新增成交"); open {
+			t.Fatalf("trade overlay dialog remained open after save for %s", tc.target)
+		}
+		if a.menuBar.trading || a.tab != marketTab || a.portfolio.editing || !menu.HasText("总市值") {
+			t.Fatalf("saving status bar trade did not return to list without touching main window: trading=%v tab=%d mainEditing=%v texts=%q",
+				a.menuBar.trading, a.tab, a.portfolio.editing, menu.Texts())
 		}
 		trades := a.portfolio.ledger.Trades()
 		if len(trades) != before+1 || trades[len(trades)-1].Instrument != tc.instrument {
 			t.Fatalf("saved trade for %s = %+v, want %+v", tc.target, trades[len(trades)-1], tc.instrument)
 		}
+		if tc.isETF && trades[len(trades)-1].Name != "证券ETF国泰" {
+			t.Fatalf("ETF name lost on status bar quick save: %+v", trades[len(trades)-1])
+		}
+		a.tab = portfolioTab
+		for _, size := range [][2]int{{windowWidth, windowHeight}, {minWindowWidth, minWindowHeight}} {
+			main.SetSize(size[0], size[1])
+			main.Frame()
+			if !main.HasText("持仓概览") || !main.HasText(tc.target) {
+				t.Fatalf("main portfolio did not sync %s at %v: %q", tc.target, size, main.Texts())
+			}
+		}
+	}
+}
+
+func TestMenuBarQuickTradeValidationCancelAndIsolation(t *testing.T) {
+	a := newMenuBarFixture(t)
+	now := time.Now().In(market.Beijing).Truncate(time.Minute)
+	cny := market.Stock{Code: "601288", Name: "农业银行", Exchange: "SH"}
+	fav := market.Stock{Code: "600000", Name: "浦发银行", Exchange: "SH"}
+	hkUnconfirmed := market.Stock{Code: "09988.HK", Name: "阿里巴巴-W", Exchange: "HK"}
+
+	if err := a.portfolio.ledger.Upsert(portfolio.Trade{
+		Instrument: cny.Instrument(), Name: cny.Name, Side: portfolio.Buy,
+		At: now.AddDate(0, 0, -2), Quantity: 200, Price: 100_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.portfolio.quotes = map[market.Instrument]market.Quote{
+		cny.Instrument(): {PreviousClose: 100_000, Open: 101_000, Last: market.MinuteQuote{Price: 105_000, At: now}},
+	}
+	a.portfolio.revalue(now)
+	if err := a.market.watch.Update(market.WatchEntry{Stock: fav, Favorite: true}); err != nil {
+		t.Fatal(err)
+	}
+	mergeMenuQuoteFixtures(&a.menuBar, []market.Instrument{fav.Instrument()}, []quoteResult{
+		{quote: market.Quote{PreviousClose: 100_000, Open: 102_000, Last: market.MinuteQuote{Price: 103_000, At: now}}},
+	})
+
+	a.tab = marketTab
+	menu := ui.NewTester(a.menuBarView, menuBarWidth, menuBarMaxHeight)
+
+	// 1. Validation failure preserves entered text, switching to 卖出 + Enter submits cleanly.
+	if err := menu.RightClick(cny.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := menu.ChooseMenuItem("新增成交"); err != nil {
+		t.Fatal(err)
+	}
+	if !menu.HasText("601288 · 现价 10.5 元") {
+		t.Fatalf("missing current quote reference in trade card: %q", menu.Texts())
+	}
+	a.menuBar.tradeForm.quantity, a.menuBar.tradeForm.price = "0", "12"
+	menu.Frame()
+	if err := menu.Click("保存成交"); err != nil {
+		t.Fatal(err)
+	}
+	if !a.menuBar.trading || !menu.HasText("成交数量必须是正整数") || a.menuBar.tradeForm.price != "12" {
+		t.Fatalf("validation failure state wrong: trading=%v form=%+v texts=%q", a.menuBar.trading, a.menuBar.tradeForm, menu.Texts())
+	}
+	if err := menu.Click(sellLabel); err != nil {
+		t.Fatal(err)
+	}
+	a.menuBar.tradeForm.quantity, a.menuBar.tradeForm.price = "50", "11.5"
+	if err := menu.Click("数量（股 / 份）"); err != nil {
+		t.Fatal(err)
+	}
+	menu.Key(0, ui.KeyEnter)
+	if a.menuBar.trading || a.tab != marketTab || !menu.HasText("总市值") {
+		t.Fatalf("Enter submit did not return to status bar list: trading=%v tab=%d texts=%q", a.menuBar.trading, a.tab, menu.Texts())
+	}
+	trades := a.portfolio.ledger.Trades()
+	if last := trades[len(trades)-1]; last.Side != portfolio.Sell || last.Quantity != 50 || last.Price != 115_000 {
+		t.Fatalf("unexpected submitted trade: %+v", last)
+	}
+
+	// 2. Cancel button, Escape key, and backdrop click dismiss the trade overlay without writing to the ledger.
+	beforeCancel := len(a.portfolio.ledger.Trades())
+	if err := menu.RightClick(fav.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := menu.ChooseMenuItem("新增成交"); err != nil {
+		t.Fatal(err)
+	}
+	if err := menu.Click("取消"); err != nil {
+		t.Fatal(err)
+	}
+	if a.menuBar.trading || len(a.portfolio.ledger.Trades()) != beforeCancel || !menu.HasText("总市值") {
+		t.Fatalf("取消 button failed: trading=%v count=%d texts=%q", a.menuBar.trading, len(a.portfolio.ledger.Trades()), menu.Texts())
+	}
+
+	if err := menu.RightClick(fav.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := menu.ChooseMenuItem("新增成交"); err != nil {
+		t.Fatal(err)
+	}
+	menu.Frame()
+	menu.Key(0, ui.KeyEscape)
+	if a.menuBar.trading || len(a.portfolio.ledger.Trades()) != beforeCancel || !menu.HasText("总市值") {
+		t.Fatalf("Escape key did not exit quick trade form: trading=%v count=%d texts=%q", a.menuBar.trading, len(a.portfolio.ledger.Trades()), menu.Texts())
+	}
+
+	if err := menu.RightClick(fav.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := menu.ChooseMenuItem("新增成交"); err != nil {
+		t.Fatal(err)
+	}
+	menu.SetSize(menuBarWidth, menuBarTradeMinHeight)
+	menu.Frame()
+	for _, label := range []string{"数量（股 / 份）", "成交价（元）"} {
+		if field, ok := menu.AccessByRole(ui.RoleTextField, label); !ok || field.Offscreen || field.Bounds.H < fieldHeight {
+			t.Fatalf("trade overlay field %s clipped at min height %d: %+v", label, menuBarTradeMinHeight, field)
+		}
+	}
+	for _, btn := range []string{"取消", "保存成交"} {
+		if b, ok := menu.AccessByRole(ui.RoleButton, btn); !ok || b.Offscreen || b.Bounds.Y+b.Bounds.H > menuBarTradeMinHeight {
+			t.Fatalf("trade overlay button %s clipped at min height %d: %+v", btn, menuBarTradeMinHeight, b)
+		}
+	}
+	menu.ClickAt(2, 2)
+	if a.menuBar.trading || a.menuBar.tradeForm.code != "" || a.menuBar.tradeForm.quantity != "" ||
+		a.menuBar.tradeForm.price != "" || len(a.portfolio.ledger.Trades()) != beforeCancel || !menu.HasText("总市值") {
+		t.Fatalf("backdrop click did not dismiss trade overlay cleanly: trading=%v form=%+v texts=%q",
+			a.menuBar.trading, a.menuBar.tradeForm, menu.Texts())
+	}
+	menu.SetSize(menuBarWidth, menuBarMaxHeight)
+
+	// 3. Unconfirmed HK stock displays 成交价（交易币种）.
+	a.openTradeFromMenuBar(hkUnconfirmed.Instrument(), hkUnconfirmed.Name)
+	menu.Frame()
+	if field, ok := menu.AccessByRole(ui.RoleTextField, "成交价（交易币种）"); !ok || field.Offscreen {
+		t.Fatalf("missing 成交价（交易币种） for unconfirmed HK stock: %+v", field)
+	}
+	menu.Key(0, ui.KeyEscape)
+
+	// 4. Status bar quick trade keeps open main-window trade dialog and detail view completely isolated.
+	a.openStock(&a.portfolio.positions, cny)
+	a.portfolio.editTrade(portfolio.Trade{Instrument: fav.Instrument(), Name: fav.Name, Side: portfolio.Buy})
+	a.portfolio.form.quantity, a.portfolio.form.price = "500", "9.99"
+	if err := menu.RightClick(cny.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := menu.ChooseMenuItem("新增成交"); err != nil {
+		t.Fatal(err)
+	}
+	a.menuBar.tradeForm.quantity, a.menuBar.tradeForm.price = "100", "10.5"
+	menu.Frame()
+	if err := menu.Click("保存成交"); err != nil {
+		t.Fatal(err)
+	}
+	if !a.portfolio.editing || a.portfolio.positions.detail == nil || a.portfolio.positions.detail.stock.Code != cny.Code ||
+		a.portfolio.form.code != fav.Code || a.portfolio.form.quantity != "500" || a.portfolio.form.price != "9.99" {
+		t.Fatalf("status bar trade mutated main window state: editing=%v detail=%+v form=%+v",
+			a.portfolio.editing, a.portfolio.positions.detail, a.portfolio.form)
+	}
+
+	// 5. Save failure stays in status bar trade form and recovers cleanly.
+	if err := menu.RightClick(cny.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := menu.ChooseMenuItem("新增成交"); err != nil {
+		t.Fatal(err)
+	}
+	a.menuBar.tradeForm.quantity, a.menuBar.tradeForm.price = "100", "10.8"
+	if err := a.portfolio.ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	menu.Frame()
+	if err := menu.Click("保存成交"); err != nil {
+		t.Fatal(err)
+	}
+	if !a.menuBar.trading || !menu.HasText("成交簿已关闭") {
+		t.Fatalf("save failure should stay inline in trade form: trading=%v texts=%q", a.menuBar.trading, menu.Texts())
+	}
+	reopened, err := portfolio.Open(filepath.Join(filepath.Dir(a.settings.path), "trades.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	a.portfolio.ledger = reopened
+	menu.Frame()
+	if err := menu.Click("保存成交"); err != nil {
+		t.Fatal(err)
+	}
+	if a.menuBar.trading || menu.HasText("成交簿已关闭") {
+		t.Fatalf("recovered save did not complete cleanly: trading=%v texts=%q", a.menuBar.trading, menu.Texts())
+	}
+
+	// 6. Ledger open failure shows inline error in status bar without touching the main window.
+	badCfg := t.TempDir()
+	t.Setenv("HOME", badCfg)
+	t.Setenv("XDG_CONFIG_HOME", badCfg)
+	t.Setenv("AppData", badCfg)
+	cfgDir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	badAppDir := filepath.Join(cfgDir, "SwimUpstream")
+	if err := os.MkdirAll(badAppDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badAppDir, "trades.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.portfolio.ledger.Close()
+	a.portfolio.ledger = nil
+	a.portfolio.editing = false
+	a.tab = marketTab
+	menu.Frame()
+	if err := menu.RightClick(fav.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := menu.ChooseMenuItem("新增成交"); err != nil {
+		t.Fatal(err)
+	}
+	if a.menuBar.trading || a.tab != marketTab || a.portfolio.editing ||
+		a.menuBar.tradeError == "" || !menu.HasText("无法读取成交簿") {
+		t.Fatalf("ledger open failure state wrong: trading=%v tab=%d editing=%v err=%q texts=%q",
+			a.menuBar.trading, a.tab, a.portfolio.editing, a.menuBar.tradeError, menu.Texts())
 	}
 }
 

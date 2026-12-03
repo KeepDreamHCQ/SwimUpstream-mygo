@@ -11,80 +11,103 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 const chartLeft, chartRight, chartFooter = 55, 14, 22
 const candleZoomStep = 1.25
 
 func (a *app) chartView(c *ui.Context, d *stockDetail) {
-	var data chartData
-	var loading bool
-	if d.period == intradayChart {
-		quote := d.quote.value
-		if len(quote.Minutes) == 0 && d.usableCachedIntraday(time.Now()) {
-			quote = market.Quote{PreviousClose: d.intraday.value.PreviousClose, Minutes: d.intraday.value.Minutes}
-		}
-		data = intradayData(quote, d.stock.Code)
-		loading = d.quote.busy()
-		if !loading || len(data.points) != 0 {
-			slot := d.quote
-			if slot.at.IsZero() {
-				slot.at = d.intraday.at
-			}
-			if slot.err == nil {
-				slot.err = slot.value.MinuteError
-			}
-			readFeedback(c, "分时", slot, func() { a.loadStockSection(d, true) })
-		}
-	} else if d.period == oneMinuteChart {
-		data = d.oneMinute.value
-		loading = d.oneMinute.busy()
-		if !loading || len(data.points) != 0 {
-			readFeedback(c, "1 分钟走势", d.oneMinute, func() { a.loadStockSection(d, true) })
-		}
-	} else if usesMinuteBars(d.period) {
-		data = d.minutes.value[d.period]
-		loading = d.minutes.busy()
-		if !loading || len(data.points) != 0 {
-			readFeedback(c, "走势", d.minutes, func() { a.loadStockSection(d, true) })
-		}
-	} else {
-		slot := d.chartSlot()
-		data = slot.value
-		loading = slot.busy()
-		if !loading || len(data.points) != 0 {
-			readFeedback(c, "走势", *slot, func() { a.loadStockSection(d, true) })
-		}
-	}
-	total := len(data.points)
-	chartCtx := chartWindowContext{total: total}
-	if total > 0 {
-		chartCtx.latestClose = data.points[total-1].bar.Close
-	}
-	if d.period >= dayChart {
-		start, end := d.candleZoom.bounds(total)
-		if start > 0 {
-			chartCtx.prevBeforeStart = data.points[start-1].bar.Close
-		}
-		data.points = data.points[start:end]
-	}
-	var idxStatus indexOverlayStatus
-	if d.showSHIndex {
-		idxStatus = a.shanghaiIndexOverlay(d.period, data)
-	}
-	var flowStatus mainFlowStatus
-	if d.showMainFlow {
-		flowStatus = a.mainFlowOverlay(d, data)
-	}
 	t := c.Theme()
 	surface := a.screenTheme().table
-	book := d.activeOrderBook()
-	showOrderBook := d.period == intradayChart && book.Valid()
-	winWidth, _ := c.Size()
-	wideOrderBook := showOrderBook && !d.orderBookCollapsed && winWidth >= 780
+	var book *market.OrderBook
+	var showOrderBook, wideOrderBook bool
 
 	ui.Column(c).FillWidth().Gap(spaceXS).Padding(spaceSM, spaceMD).
 		Background(surface).Border(1, t.Border).Radius(cardRadius).Children(func() {
+		ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(spaceSM).Children(func() {
+			stockTabs(c, "行情周期", &d.period, chartPeriods[:], spaceSM, func() {
+				d.resetChartZoom()
+				a.loadStockSection(d, false)
+			})
+			if d.period >= dayChart && d.period <= yearChart {
+				adjustmentMenu(c, d, func() { a.loadStockSection(d, false) })
+			}
+			if secondaryAction(c, "恢复默认").MinHeight(fieldHeight).Clicked() {
+				d.resetChart()
+				a.loadStockSection(d, false)
+			}
+		})
+
+		var data chartData
+		var loading bool
+		var feedback func()
+		if d.period == intradayChart {
+			quote := d.quote.value
+			if len(quote.Minutes) == 0 && d.usableCachedIntraday(time.Now()) {
+				quote = market.Quote{PreviousClose: d.intraday.value.PreviousClose, Minutes: d.intraday.value.Minutes}
+			}
+			data = intradayData(quote, d.stock.Code)
+			loading = d.quote.busy()
+			if !loading || len(data.points) != 0 {
+				slot := d.quote
+				if slot.at.IsZero() {
+					slot.at = d.intraday.at
+				}
+				if slot.err == nil {
+					slot.err = slot.value.MinuteError
+				}
+				feedback = func() { readFeedback(c, "分时", slot, func() { a.loadStockSection(d, true) }) }
+			}
+		} else if d.period == oneMinuteChart {
+			data = d.oneMinute.value
+			loading = d.oneMinute.busy()
+			if !loading || len(data.points) != 0 {
+				slot := d.oneMinute
+				feedback = func() { readFeedback(c, "1 分钟走势", slot, func() { a.loadStockSection(d, true) }) }
+			}
+		} else if usesMinuteBars(d.period) {
+			data = d.minutes.value[d.period]
+			loading = d.minutes.busy()
+			if !loading || len(data.points) != 0 {
+				slot := d.minutes
+				feedback = func() { readFeedback(c, "走势", slot, func() { a.loadStockSection(d, true) }) }
+			}
+		} else {
+			slot := d.chartSlot()
+			data = slot.value
+			loading = slot.busy()
+			if !loading || len(data.points) != 0 {
+				snap := *slot
+				feedback = func() { readFeedback(c, "走势", snap, func() { a.loadStockSection(d, true) }) }
+			}
+		}
+		total := len(data.points)
+		chartCtx := chartWindowContext{total: total}
+		if total > 0 {
+			chartCtx.latestClose = data.points[total-1].bar.Close
+		}
+		if d.period >= dayChart {
+			start, end := d.candleZoom.bounds(total)
+			if start > 0 {
+				chartCtx.prevBeforeStart = data.points[start-1].bar.Close
+			}
+			data.points = data.points[start:end]
+		}
+		var idxStatus indexOverlayStatus
+		if d.showSHIndex {
+			idxStatus = a.shanghaiIndexOverlay(d.period, data)
+		}
+		var flowStatus mainFlowStatus
+		if d.showMainFlow {
+			flowStatus = a.mainFlowOverlay(d, data)
+		}
+		tradeMarkers := a.tradeMarkerOverlay(d, data, d.period)
+		book = d.activeOrderBook()
+		showOrderBook = d.period == intradayChart && book.Valid()
+		winWidth, _ := c.Size()
+		wideOrderBook = showOrderBook && !d.orderBookCollapsed && winWidth >= 780
+
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Wrap().Gap(spaceSM).Children(func() {
 			if len(data.points) > 0 {
 				label := fmt.Sprintf("%d 根 · %s", len(data.points), chartDate(data.points[len(data.points)-1].bar.At, d.period))
@@ -125,6 +148,9 @@ func (a *app) chartView(c *ui.Context, d *stockDetail) {
 				a.indicatorPopover(c, d)
 			})
 		})
+		if feedback != nil {
+			feedback()
+		}
 		if d.showSHIndex && idxStatus.err != nil && !idxStatus.loading {
 			ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(spaceSM).Children(func() {
 				prefix := "上证指数获取失败 · "
@@ -158,32 +184,19 @@ func (a *app) chartView(c *ui.Context, d *stockDetail) {
 		} else if wideOrderBook {
 			ui.Row(c).FillWidth().Gap(spaceMD).AlignItems(ui.Start).Children(func() {
 				ui.Column(c).Grow(1).MinWidth(0).Gap(spaceXS).Children(func() {
-					a.stockPlot(c, d, data, idxStatus.overlay, flowStatus.overlay, surface, chartCtx)
-					chartLegend(c, d.indicators, data, d.period, d.showSHIndex, idxStatus, d.showMainFlow, flowStatus)
+					a.stockPlot(c, d, data, idxStatus.overlay, flowStatus.overlay, tradeMarkers, surface, chartCtx)
+					chartLegend(c, d.indicators, data, d.period, d.showSHIndex, idxStatus, d.showMainFlow, flowStatus, tradeMarkers)
 				})
 				a.orderBookView(c, d, book, 218)
 			})
 		} else {
-			a.stockPlot(c, d, data, idxStatus.overlay, flowStatus.overlay, surface, chartCtx)
-			chartLegend(c, d.indicators, data, d.period, d.showSHIndex, idxStatus, d.showMainFlow, flowStatus)
+			a.stockPlot(c, d, data, idxStatus.overlay, flowStatus.overlay, tradeMarkers, surface, chartCtx)
+			chartLegend(c, d.indicators, data, d.period, d.showSHIndex, idxStatus, d.showMainFlow, flowStatus, tradeMarkers)
 		}
 	})
 	if showOrderBook && !d.orderBookCollapsed && !wideOrderBook {
 		a.orderBookView(c, d, book, 0)
 	}
-	ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(spaceSM).Children(func() {
-		stockTabs(c, "行情周期", &d.period, chartPeriods[:], spaceSM, func() {
-			d.resetChartZoom()
-			a.loadStockSection(d, false)
-		})
-		if d.period >= dayChart && d.period <= yearChart {
-			adjustmentMenu(c, d, func() { a.loadStockSection(d, false) })
-		}
-		if secondaryAction(c, "恢复默认").MinHeight(fieldHeight).Clicked() {
-			d.resetChart()
-			a.loadStockSection(d, false)
-		}
-	})
 }
 
 type indicatorSwatchKind uint8
@@ -193,6 +206,7 @@ const (
 	swatchDashed
 	swatchDualBar
 	swatchMarker
+	swatchTradeMarker
 )
 
 type indicatorSwatch struct {
@@ -247,6 +261,9 @@ func (a *app) indicatorPopover(c *ui.Context, d *stockDetail) {
 				}
 				indicatorCheckRow(c, &d.indicators.boll, "BOLL", false, "", indicatorSwatch{kind: swatchLine, color: chartBandColor}, nil)
 				indicatorCheckRow(c, &d.indicators.extremes, "高低价标注", false, "", indicatorSwatch{kind: swatchMarker, color: t.TextMuted}, nil)
+			}
+			if supportsTradeMarkerPeriod(d.period) {
+				indicatorCheckRow(c, &d.indicators.tradeMarkers, "买卖标识", false, "", indicatorSwatch{kind: swatchTradeMarker}, nil)
 			}
 			indicatorCheckRow(c, &d.showSHIndex, "上证指数", false, "", indicatorSwatch{kind: swatchDashed, color: chartIndexLine}, func() {
 				if d.showSHIndex {
@@ -338,6 +355,12 @@ func drawIndicatorSwatch(c *ui.Context, s indicatorSwatch) {
 			p.Line(r.X+4, r.Y+2, r.X+12, r.Y+2, 1.4, s.color)
 			p.Line(r.X+8, r.Y+2, r.X+8, r.Y+r.H-2, 1.2, s.color.Alpha(0.7))
 			p.Line(r.X+4, r.Y+r.H-2, r.X+12, r.Y+r.H-2, 1.4, s.color)
+		case swatchTradeMarker:
+			var buyTri, sellTri ui.Path
+			buyTri.MoveTo(r.X+4.5, r.Y+2).LineTo(r.X+8, r.Y+10).LineTo(r.X+1, r.Y+10).Close()
+			p.FillPath(&buyTri, chartTradeBuyFill)
+			sellTri.MoveTo(r.X+8, r.Y+2).LineTo(r.X+15, r.Y+2).LineTo(r.X+11.5, r.Y+10).Close()
+			p.FillPath(&sellTri, chartTradeSellFill)
 		}
 	})
 }
@@ -358,7 +381,7 @@ func adjustmentMenu(c *ui.Context, d *stockDetail, changed func()) {
 	}).Label("复权口径 · " + labels[d.adjust]).MinHeight(fieldHeight).Radius(pillRadius)
 }
 
-func chartLegend(c *ui.Context, indicators chartIndicators, data chartData, period int, showIndex bool, idxStatus indexOverlayStatus, showFlow bool, flowStatus mainFlowStatus) {
+func chartLegend(c *ui.Context, indicators chartIndicators, data chartData, period int, showIndex bool, idxStatus indexOverlayStatus, showFlow bool, flowStatus mainFlowStatus, markers tradeMarkerOverlay) {
 	ui.Row(c).FillWidth().Wrap().Gap(spaceMD).Children(func() {
 		if data.line {
 			legend := statusLabel(c, "价格").TextColor(chartPriceLine)
@@ -391,6 +414,14 @@ func chartLegend(c *ui.Context, indicators chartIndicators, data chartData, peri
 				statusLabel(c, "上证指数加载中…")
 			} else if idxStatus.err == nil && len(data.points) > 0 {
 				statusLabel(c, "上证暂无同期数据")
+			}
+		}
+		if indicators.tradeMarkers && markers.hasAny {
+			if markers.hasBuy {
+				statusLabel(c, "B 买入").TextColor(gainColor)
+			}
+			if markers.hasSell {
+				statusLabel(c, "S 卖出").TextColor(lossColor)
 			}
 		}
 		if showFlow {
@@ -566,7 +597,108 @@ func prevCloseForPoint(data chartData, i int, prevBeforeStart float64) float64 {
 	return 0
 }
 
-func buildStockPopupSpec(key string, stock market.Stock, period int, data chartData, overlay indexOverlay, flow mainFlowOverlay, indicators chartIndicators, idx int, chartCtx chartWindowContext, places int, neutral ui.Color, anchorX, anchorY float32, plotRect ui.Rect) chartPopupSpec {
+func tradeMarkerPopupRows(mp tradeMarkerPoint, barAt time.Time, period int, places int) []chartPopupRow {
+	if len(mp.trades) == 0 {
+		return nil
+	}
+	barMin := barAt.In(market.Beijing).Format("15:04")
+	if len(mp.trades) <= 3 {
+		rows := make([]chartPopupRow, 0, len(mp.trades))
+		for _, tr := range mp.trades {
+			trAt := tr.At.In(market.Beijing)
+			trMin := trAt.Format("15:04")
+			label := sideLabel(tr.Side)
+			if period == dayChart || (period == intradayChart && trMin != barMin) {
+				label += " " + trMin
+			}
+			color := gainColor
+			if tr.Side == portfolio.Sell {
+				color = lossColor
+			}
+			rows = append(rows, chartPopupRow{
+				label:      label,
+				value:      fmt.Sprintf("%s × %d股", priceText(portfolio.Yuan(tr.Price)), tr.Quantity),
+				valueColor: color,
+				dotColor:   color,
+				boldValue:  true,
+			})
+		}
+		return rows
+	}
+
+	var buyCount, sellCount int
+	var buyQty, sellQty int64
+	var buySum, sellSum float64
+	for _, tr := range mp.trades {
+		price := float64(tr.Price) / market.PriceScale
+		if tr.Side == portfolio.Sell {
+			sellCount++
+			sellQty += tr.Quantity
+			sellSum += price * float64(tr.Quantity)
+		} else {
+			buyCount++
+			buyQty += tr.Quantity
+			buySum += price * float64(tr.Quantity)
+		}
+	}
+	var rows []chartPopupRow
+	if buyCount > 0 {
+		rows = append(rows, chartPopupRow{
+			label:      fmt.Sprintf("买入 %d笔", buyCount),
+			value:      fmt.Sprintf("均%.*f × %d股", places, buySum/float64(buyQty), buyQty),
+			valueColor: gainColor,
+			dotColor:   gainColor,
+			boldValue:  true,
+		})
+	}
+	if sellCount > 0 {
+		rows = append(rows, chartPopupRow{
+			label:      fmt.Sprintf("卖出 %d笔", sellCount),
+			value:      fmt.Sprintf("均%.*f × %d股", places, sellSum/float64(sellQty), sellQty),
+			valueColor: lossColor,
+			dotColor:   lossColor,
+			boldValue:  true,
+		})
+	}
+	return rows
+}
+
+func tradeMarkerSummaryText(mp tradeMarkerPoint) string {
+	if len(mp.trades) == 0 {
+		return ""
+	}
+	var buyCount, sellCount int
+	var buyQty, sellQty int64
+	var lastBuy, lastSell portfolio.Trade
+	for _, tr := range mp.trades {
+		if tr.Side == portfolio.Sell {
+			sellCount++
+			sellQty += tr.Quantity
+			lastSell = tr
+		} else {
+			buyCount++
+			buyQty += tr.Quantity
+			lastBuy = tr
+		}
+	}
+	var parts []string
+	if buyCount == 1 {
+		parts = append(parts, fmt.Sprintf("买入 %d股@%s", lastBuy.Quantity, priceText(portfolio.Yuan(lastBuy.Price))))
+	} else if buyCount > 1 {
+		parts = append(parts, fmt.Sprintf("买入 %d笔 共%d股", buyCount, buyQty))
+	}
+	if sellCount == 1 {
+		parts = append(parts, fmt.Sprintf("卖出 %d股@%s", lastSell.Quantity, priceText(portfolio.Yuan(lastSell.Price))))
+	} else if sellCount > 1 {
+		parts = append(parts, fmt.Sprintf("卖出 %d笔 共%d股", sellCount, sellQty))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "  " + strings.Join(parts, "  ")
+}
+
+func buildStockPopupSpec(key string, stock market.Stock, period int, data chartData, overlay indexOverlay, flow mainFlowOverlay, markers tradeMarkerOverlay, indicators chartIndicators, idx int, chartCtx chartWindowContext, places int, neutral ui.Color, anchorX, anchorY float32, plotRect ui.Rect) chartPopupSpec {
 	pt := data.points[idx]
 	bar := pt.bar
 	title, subtitle := chartPopupHeader(bar.At, period)
@@ -750,6 +882,11 @@ func buildStockPopupSpec(key string, stock market.Stock, period int, data chartD
 			})
 		}
 	}
+	if markers.hasAny && idx < len(markers.points) {
+		if tradeGroup := tradeMarkerPopupRows(markers.points[idx], bar.At, period, places); len(tradeGroup) > 0 {
+			groups = append(groups, tradeGroup)
+		}
+	}
 
 	return chartPopupSpec{
 		key:      key,
@@ -762,7 +899,7 @@ func buildStockPopupSpec(key string, stock market.Stock, period int, data chartD
 	}
 }
 
-func (a *app) stockPlot(c *ui.Context, d *stockDetail, data chartData, overlay indexOverlay, flow mainFlowOverlay, surface ui.Color, chartCtx chartWindowContext) {
+func (a *app) stockPlot(c *ui.Context, d *stockDetail, data chartData, overlay indexOverlay, flow mainFlowOverlay, markers tradeMarkerOverlay, surface ui.Color, chartCtx chartWindowContext) {
 	_, height := c.Size()
 	t := c.Theme()
 	total := chartCtx.total
@@ -910,8 +1047,11 @@ func (a *app) stockPlot(c *ui.Context, d *stockDetail, data chartData, overlay i
 			detail += fmt.Sprintf(" (入 %s / 出 %s)", compactQuote(fp.inflow, ""), compactQuote(fp.outflow, ""))
 		}
 	}
+	if markers.hasAny && i < len(markers.points) {
+		detail += tradeMarkerSummaryText(markers.points[i])
+	}
 	plot.Description(detail).Draw(func(p *ui.Painter, r ui.Rect) {
-		drawStockPlot(p, r, t, surface, data, overlay, flow, d.period, d.indicators, cursor, d.stock.Code, places)
+		drawStockPlot(p, r, t, surface, data, overlay, flow, markers, d.period, d.indicators, cursor, d.stock.Code, places)
 	})
 	if !isDragging && !a.hasBlockingDetailOverlay(d) && (hovering || d.cursor >= 0) && cursor >= 0 && cursor <= last && pb.W > chartLeft+chartRight && pb.H > 0 {
 		anchorX := pb.X + chartLeft + data.xAt(cursor)*(pb.W-chartLeft-chartRight)
@@ -919,7 +1059,7 @@ func (a *app) stockPlot(c *ui.Context, d *stockDetail, data chartData, overlay i
 		if hovering {
 			anchorY = pointerY
 		}
-		spec := buildStockPopupSpec("stock-plot-popup", d.stock, d.period, data, overlay, flow, d.indicators, cursor, chartCtx, places, t.Text, anchorX, anchorY, pb)
+		spec := buildStockPopupSpec("stock-plot-popup", d.stock, d.period, data, overlay, flow, markers, d.indicators, cursor, chartCtx, places, t.Text, anchorX, anchorY, pb)
 		chartHoverPopup(c, spec)
 	}
 	statusLabel(c, detail).FontFeatures("tnum").Wrap()
@@ -938,7 +1078,7 @@ func hasMACD(data chartData) bool {
 	return !data.line && !math.IsNaN(data.points[len(data.points)-1].values.histogram)
 }
 
-func drawStockPlot(p *ui.Painter, r ui.Rect, theme *ui.Theme, surface ui.Color, data chartData, overlay indexOverlay, flow mainFlowOverlay, period int, options chartIndicators, cursor int, code string, places int) {
+func drawStockPlot(p *ui.Painter, r ui.Rect, theme *ui.Theme, surface ui.Color, data chartData, overlay indexOverlay, flow mainFlowOverlay, markers tradeMarkerOverlay, period int, options chartIndicators, cursor int, code string, places int) {
 	plot := ui.Rect{X: r.X + chartLeft, Y: r.Y + 8, W: r.W - chartLeft - chartRight, H: r.H - chartFooter - 8}
 	if plot.W <= 0 || plot.H <= 0 {
 		return
@@ -993,7 +1133,7 @@ func drawStockPlot(p *ui.Painter, r ui.Rect, theme *ui.Theme, surface ui.Color, 
 		width = min(8, max(1.3, width))
 	}
 	grid := theme.Border.Alpha(0.75)
-	yPrice := drawChartPrices(p, r.X, theme, grid, surface, price, data, overlay, options, width, xAt, places)
+	yPrice := drawChartPrices(p, r.X, theme, grid, surface, price, data, overlay, markers, options, width, xAt, places)
 	var yVol, yMACD func(float64) float32
 	if volume.H > 0 {
 		yVol = drawChartVolume(p, r.X, theme, grid, volume, data, options, width, xAt)
@@ -1061,7 +1201,7 @@ func chartScale(box ui.Rect, low, high float64) func(float64) float32 {
 	return func(value float64) float32 { return box.Y + float32((high-value)/(high-low))*box.H }
 }
 
-func drawChartPrices(p *ui.Painter, left float32, theme *ui.Theme, grid, surface ui.Color, box ui.Rect, data chartData, overlay indexOverlay, options chartIndicators, width float32, xAt func(int) float32, places int) func(float64) float32 {
+func drawChartPrices(p *ui.Painter, left float32, theme *ui.Theme, grid, surface ui.Color, box ui.Rect, data chartData, overlay indexOverlay, markers tradeMarkerOverlay, options chartIndicators, width float32, xAt func(int) float32, places int) func(float64) float32 {
 	low, high := math.Inf(1), math.Inf(-1)
 	add := func(value float64) {
 		if !math.IsNaN(value) {
@@ -1098,8 +1238,37 @@ func drawChartPrices(p *ui.Painter, left float32, theme *ui.Theme, grid, surface
 			}
 		}
 	}
-	padding := max((high-low)*0.04, 0.01)
-	low, high = low-padding, high+padding
+	span := high - low
+	basePad := max(span*0.04, 0.01)
+	lowPad, highPad := basePad, basePad
+	if markers.hasAny && box.H > 20 {
+		if span > 0 {
+			sides := 0
+			if markers.hasBuy {
+				sides++
+			}
+			if markers.hasSell {
+				sides++
+			}
+			reserve := min(float32(20), box.H*0.22)
+			inner := max(box.H-float32(sides)*reserve, box.H*0.4)
+			markerPad := span * float64(reserve/inner)
+			if markers.hasBuy {
+				lowPad = max(lowPad, markerPad)
+			}
+			if markers.hasSell {
+				highPad = max(highPad, markerPad)
+			}
+		} else {
+			if markers.hasBuy {
+				lowPad = max(lowPad, 0.02)
+			}
+			if markers.hasSell {
+				highPad = max(highPad, 0.02)
+			}
+		}
+	}
+	low, high = low-lowPad, high+highPad
 	yAt := chartScale(box, low, high)
 	drawOverlay := func() {
 		if !overlay.hasAny {
@@ -1135,6 +1304,7 @@ func drawChartPrices(p *ui.Painter, left float32, theme *ui.Theme, grid, surface
 			})
 		}
 		drawOverlay()
+		drawChartTradeMarkers(p, box, surface, data, markers, xAt, yAt)
 		return yAt
 	}
 	for i, point := range data.points {
@@ -1161,6 +1331,7 @@ func drawChartPrices(p *ui.Painter, left float32, theme *ui.Theme, grid, surface
 		chartLine(p, data.points, xAt, yAt, chartBandColor.Alpha(0.65), false, func(v chartPoint) float64 { return v.values.lower })
 	}
 	drawOverlay()
+	drawChartTradeMarkers(p, box, surface, data, markers, xAt, yAt)
 	// Annotate visible window high/low extremes matching reference candlestick markers.
 	if options.extremes && len(data.points) > 1 {
 		hiIdx, loIdx := 0, 0
@@ -1178,9 +1349,17 @@ func drawChartPrices(p *ui.Painter, left float32, theme *ui.Theme, grid, surface
 			x := max(box.X, min(box.X+box.W-tw, xAt(idx)-tw/2))
 			y := yAt(val) + 2
 			if above {
-				y = max(box.Y, yAt(val)-13)
+				offset := float32(13)
+				if markers.hasAny && idx < len(markers.points) && markers.points[idx].hasSell {
+					offset = 32
+				}
+				y = max(box.Y, yAt(val)-offset)
 			} else {
-				y = min(box.Y+box.H-12, yAt(val)+2)
+				offset := float32(2)
+				if markers.hasAny && idx < len(markers.points) && markers.points[idx].hasBuy {
+					offset = 21
+				}
+				y = min(box.Y+box.H-12, yAt(val)+offset)
 			}
 			p.Text(x, y, txt, 10, theme.Text)
 		}
@@ -1188,6 +1367,78 @@ func drawChartPrices(p *ui.Painter, left float32, theme *ui.Theme, grid, surface
 		drawExtreme(loIdx, data.points[loIdx].bar.Low, false)
 	}
 	return yAt
+}
+
+func drawChartTradeMarkers(p *ui.Painter, box ui.Rect, surface ui.Color, data chartData, markers tradeMarkerOverlay, xAt func(int) float32, yAt func(float64) float32) {
+	if !markers.hasAny || box.W <= 0 || box.H <= 0 {
+		return
+	}
+	for i, mp := range markers.points {
+		if i >= len(data.points) || (!mp.hasBuy && !mp.hasSell) {
+			continue
+		}
+		x := xAt(i)
+		bar := data.points[i].bar
+		buyAnchor, sellAnchor := yAt(bar.Low), yAt(bar.High)
+		if data.line {
+			anchor := yAt(bar.Close)
+			buyAnchor, sellAnchor = anchor, anchor
+		}
+		if mp.hasBuy {
+			drawTradeBadge(p, x, buyAnchor, true, box, surface)
+		}
+		if mp.hasSell {
+			drawTradeBadge(p, x, sellAnchor, false, box, surface)
+		}
+	}
+}
+
+func drawTradeBadge(p *ui.Painter, x, anchorY float32, buy bool, box ui.Rect, surface ui.Color) {
+	letter, fill := "S", chartTradeSellFill
+	if buy {
+		letter, fill = "B", chartTradeBuyFill
+	}
+	span := ui.Span{Text: letter, Size: 9.5, Weight: 700, Color: ui.Hex("#FFFFFF")}
+	tw, th := p.MeasureText(0, span)
+	if tw <= 0 {
+		tw = 6
+	}
+	if th <= 0 {
+		th = 11
+	}
+	badgeW := max(float32(14), tw+5)
+	badgeH := max(float32(14), th+2)
+	const radius, gap, tipH, tipHalfW float32 = 3.5, 2, 3.5, 3
+
+	badgeX := max(box.X+1, min(box.X+box.W-badgeW-1, x-badgeW/2))
+	tipX := max(badgeX+tipHalfW+1, min(badgeX+badgeW-tipHalfW-1, x))
+
+	var badgeY float32
+	var tri ui.Path
+	var drawTip bool
+	if buy {
+		tipY := anchorY + gap
+		badgeY = max(box.Y+1, min(box.Y+box.H-badgeH-1, tipY+tipH))
+		drawTip = badgeY >= tipY+tipH-0.5
+		if drawTip {
+			tri.MoveTo(tipX, badgeY-tipH).LineTo(tipX+tipHalfW, badgeY+0.8).LineTo(tipX-tipHalfW, badgeY+0.8).Close()
+		}
+	} else {
+		tipY := anchorY - gap
+		badgeY = max(box.Y+1, min(box.Y+box.H-badgeH-1, tipY-tipH-badgeH))
+		drawTip = badgeY+badgeH <= tipY-tipH+0.5
+		if drawTip {
+			tri.MoveTo(tipX, badgeY+badgeH+tipH).LineTo(tipX-tipHalfW, badgeY+badgeH-0.8).LineTo(tipX+tipHalfW, badgeY+badgeH-0.8).Close()
+		}
+	}
+
+	rect := ui.Rect{X: badgeX, Y: badgeY, W: badgeW, H: badgeH}
+	p.Fill(rect, fill, radius)
+	p.Stroke(rect, surface.Alpha(0.9), radius, 1)
+	if drawTip {
+		p.FillPath(&tri, fill)
+	}
+	p.RichText(badgeX+(badgeW-tw)/2, badgeY+(badgeH-th)/2, 0, span)
 }
 
 func absY(v float32) float32 {
@@ -1603,49 +1854,51 @@ func (a *app) orderBookView(c *ui.Context, d *stockDetail, book *market.OrderBoo
 			stockTabs(c, "盘口口径", &d.orderBookMode, []string{"量", "额"}, spaceSM, func() {})
 		})
 		drawSide := func(labelPrefix string, levels [5]market.OrderLevel, reverse bool, barColor ui.Color) {
-			for step := range 5 {
-				idx := step
-				if reverse {
-					idx = 4 - step
-				}
-				lv := levels[idx]
-				priceText := "—"
-				priceColor := t.TextMuted
-				if lv.Price > 0 {
-					pf := float64(lv.Price) / market.PriceScale
-					priceText = fmt.Sprintf("%.*f", places, pf)
-					if preClose > 0 {
-						diff := pf - preClose
-						priceColor = numberColor(c, &diff)
-					} else {
-						priceColor = t.Text
+			ui.Column(c).FillWidth().Gap(1).Children(func() {
+				for step := range 5 {
+					idx := step
+					if reverse {
+						idx = 4 - step
+					}
+					lv := levels[idx]
+					priceText := "—"
+					priceColor := t.TextMuted
+					if lv.Price > 0 {
+						pf := float64(lv.Price) / market.PriceScale
+						priceText = fmt.Sprintf("%.*f", places, pf)
+						if preClose > 0 {
+							diff := pf - preClose
+							priceColor = numberColor(c, &diff)
+						} else {
+							priceColor = t.Text
+						}
+					}
+					var pct float32
+					if maxVal > 0 {
+						pct = float32(metricOf(lv) / maxVal)
+					}
+					rowLabel := fmt.Sprintf("%s%d", labelPrefix, idx+1)
+					row := ui.Row(c).FillWidth().Height(20).AlignItems(ui.Center).Justify(ui.SpaceBetween).
+						Gap(spaceXS).Padding(0, spaceXS).Radius(4).Cursor(ui.CursorPointer).
+						Tooltip(rowLabel + " " + priceText + " · 点击复制价格").
+						Draw(func(p *ui.Painter, r ui.Rect) {
+							if pct > 0 {
+								bw := r.W * pct
+								p.Fill(ui.Rect{X: r.X + r.W - bw, Y: r.Y + 1, W: bw, H: r.H - 2}, barColor.Alpha(0.18), 3)
+							}
+						}).Children(func() {
+						statusLabel(c, rowLabel).SingleLine()
+						ui.Text(c, priceText).FontSize(metaSize).FontWeight(600).FontFeatures("tnum").
+							TextColor(priceColor).SingleLine()
+						ui.Text(c, formatLevelVal(lv)).FontSize(metaSize).FontFeatures("tnum").
+							TextColor(t.TextMuted).SingleLine()
+					})
+					if lv.Price > 0 && row.Clicked() {
+						mygo.Clipboard.WriteText(priceText)
+						d.notice = "已复制价格 " + priceText
 					}
 				}
-				var pct float32
-				if maxVal > 0 {
-					pct = float32(metricOf(lv) / maxVal)
-				}
-				rowLabel := fmt.Sprintf("%s%d", labelPrefix, idx+1)
-				row := ui.Row(c).FillWidth().Height(22).AlignItems(ui.Center).Justify(ui.SpaceBetween).
-					Gap(spaceXS).Padding(0, spaceXS).Radius(4).Cursor(ui.CursorPointer).
-					Tooltip(rowLabel + " " + priceText + " · 点击复制价格").
-					Draw(func(p *ui.Painter, r ui.Rect) {
-						if pct > 0 {
-							bw := r.W * pct
-							p.Fill(ui.Rect{X: r.X + r.W - bw, Y: r.Y + 2, W: bw, H: r.H - 4}, barColor.Alpha(0.18), 3)
-						}
-					}).Children(func() {
-					statusLabel(c, rowLabel).SingleLine()
-					ui.Text(c, priceText).FontSize(metaSize).FontWeight(600).FontFeatures("tnum").
-						TextColor(priceColor).SingleLine()
-					ui.Text(c, formatLevelVal(lv)).FontSize(metaSize).FontFeatures("tnum").
-						TextColor(t.TextMuted).SingleLine()
-				})
-				if lv.Price > 0 && row.Clicked() {
-					mygo.Clipboard.WriteText(priceText)
-					d.notice = "已复制价格 " + priceText
-				}
-			}
+			})
 		}
 		drawSide("卖", book.Sell, true, lossColor)
 		ui.Box(c).FillWidth().Height(1).Background(t.Border)
@@ -1791,10 +2044,14 @@ func (a *app) historyReplayDialog(c *ui.Context, d *stockDetail) {
 				idx = cursor
 			}
 			curPt := replayData.points[idx].bar
+			replayMarkers := a.tradeMarkerOverlay(d, replayData, intradayChart)
 			detail := fmt.Sprintf("%s  价格 %.*f  成交额 %s", curPt.At.In(market.Beijing).Format("15:04"), places, curPt.Close, compactQuote(&totalAmt, currency))
-			replayIndicators := chartIndicators{average: true, prevClose: true, volume: true}
+			if replayMarkers.hasAny && idx < len(replayMarkers.points) {
+				detail += tradeMarkerSummaryText(replayMarkers.points[idx])
+			}
+			replayIndicators := chartIndicators{average: true, prevClose: true, volume: true, tradeMarkers: d.indicators.tradeMarkers}
 			plot.Description(detail).Draw(func(p *ui.Painter, r ui.Rect) {
-				drawStockPlot(p, r, t, surface, replayData, indexOverlay{}, mainFlowOverlay{}, intradayChart, replayIndicators, cursor, d.stock.Code, places)
+				drawStockPlot(p, r, t, surface, replayData, indexOverlay{}, mainFlowOverlay{}, replayMarkers, intradayChart, replayIndicators, cursor, d.stock.Code, places)
 			})
 			if !a.settings.open && (hovering || d.replayCursor >= 0) && cursor >= 0 && cursor <= last && pb.W > chartLeft+chartRight && pb.H > 0 {
 				anchorX := pb.X + chartLeft + replayData.xAt(cursor)*(pb.W-chartLeft-chartRight)
@@ -1803,7 +2060,7 @@ func (a *app) historyReplayDialog(c *ui.Context, d *stockDetail) {
 					anchorY = pointerY
 				}
 				replayCtx := chartWindowContext{total: len(replayData.points), latestClose: closeP}
-				spec := buildStockPopupSpec("replay-plot-popup", d.stock, intradayChart, replayData, indexOverlay{}, mainFlowOverlay{}, replayIndicators, cursor, replayCtx, places, t.Text, anchorX, anchorY, pb)
+				spec := buildStockPopupSpec("replay-plot-popup", d.stock, intradayChart, replayData, indexOverlay{}, mainFlowOverlay{}, replayMarkers, replayIndicators, cursor, replayCtx, places, t.Text, anchorX, anchorY, pb)
 				chartHoverPopup(c, spec)
 			}
 			statusLabel(c, detail).FontFeatures("tnum").SingleLine()

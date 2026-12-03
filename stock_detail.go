@@ -4,14 +4,17 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/big"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 const (
@@ -106,6 +109,9 @@ type stockDetail struct {
 	seatPage   int
 	seatDetail marketRead[market.SeatDetail]
 	seatTable  ui.ListState
+
+	tradesOpen  bool
+	tradesTable ui.ListState
 
 	priceAlertEditor
 }
@@ -843,6 +849,8 @@ func (a *app) stockDetailView(c *ui.Context, p *stockBrowser) {
 			a.boardMembersDialog(c, p, d)
 		case d.seatOpen:
 			a.seatDetailDialog(c, p, d)
+		case d.tradesOpen:
+			a.stockTradesDialog(c, d)
 		default:
 			if a.tradeEditor(c) {
 				d.notice = "已保存成交"
@@ -929,6 +937,9 @@ func (a *app) stockToolbar(c *ui.Context, d *stockDetail, back func()) {
 				d.notice = ""
 				a.loadStockHeader(d, true)
 				a.loadStockSection(d, true)
+			}
+			if secondaryAction(c, "成交记录").Padding(0, spaceSM).Clicked() {
+				a.openStockTrades(d)
 			}
 			if primaryAction(c, "加持仓").Padding(0, spaceSM).Disabled(awaitingCurrency).Clicked() {
 				a.openStockTrade(d)
@@ -1145,6 +1156,68 @@ func compactQuote(value *float64, unit string) string {
 	default:
 		return scalar(value, unit, false)
 	}
+}
+
+func (a *app) stockTradesDialog(c *ui.Context, d *stockDetail) {
+	ui.Modal(c, &d.tradesOpen, func() {
+		winW, winH := c.Size()
+		w := min(float32(720), winW-spaceXL*3)
+		ui.Column(c).Width(w).MaxHeight(winH-spaceXL*3).Gap(spaceSM).Children(func() {
+			title := d.stock.Title() + " · 成交记录"
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(spaceSM).Children(func() {
+				pageTitle(c, title).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(title)
+				if secondaryAction(c, "关闭").MinHeight(fieldHeight).Shrink(0).Clicked() {
+					d.tradesOpen = false
+				}
+			})
+			trades := a.portfolio.stockTrades(d.stock.Instrument())
+			if len(trades) == 0 {
+				analysisEmpty(c, "暂无该证券的成交记录")
+				return
+			}
+			var buys, sells int
+			for _, trade := range trades {
+				if trade.Side == portfolio.Sell {
+					sells++
+				} else {
+					buys++
+				}
+			}
+			statusLabel(c, fmt.Sprintf("%s · 共 %d 笔成交（买入 %d，卖出 %d）", d.stock.Code, len(trades), buys, sells))
+			columns := []ui.TableColumn{
+				{Title: "成交时间", Width: 164},
+				{Title: "方向", Width: 58},
+				{Title: "成交数量", Width: 88, Align: ui.End},
+				{Title: "成交价", MinWidth: 93, Align: ui.End},
+				{Title: "成交金额", MinWidth: 110, Align: ui.End},
+				{Title: "手续费", Width: 90, Align: ui.End},
+			}
+			d.tradesTable.Key = func(i int) any { return trades[i].ID }
+			d.tradesTable.Label = func(i int) string {
+				trade := trades[i]
+				return d.stock.Title() + " " + sideLabel(trade.Side) + " " + trade.At.In(market.Beijing).Format(time.DateTime)
+			}
+			tableH := min(float32(36+len(trades)*34), max(float32(140), winH-196))
+			dataTable(c, a.screenTheme(), "个股成交记录", &d.tradesTable, columns, len(trades), func(row, col int) {
+				trade := trades[row]
+				amount := new(big.Rat).Mul(portfolio.Yuan(trade.Price), big.NewRat(trade.Quantity, 1))
+				values := [6]string{
+					trade.At.In(market.Beijing).Format(time.DateTime),
+					sideLabel(trade.Side),
+					strconv.FormatInt(trade.Quantity, 10),
+					priceText(portfolio.Yuan(trade.Price)),
+					moneyText(amount, false),
+					moneyText(portfolio.Yuan(trade.Fee), false),
+				}
+				if unit := market.CurrencyUnit(trade.Instrument.CurrencyCode()); unit != "元" {
+					values[3] += " " + unit
+					values[4] += " " + unit
+					values[5] += " " + unit
+				}
+				ui.Text(c, values[col]).SingleLine().Ellipsis("…").FontFeatures("tnum").Tooltip(values[col])
+			}).Height(tableH).Grow(0)
+		})
+	}).Label("个股成交记录").Padding(spaceLG).Radius(dialogRadius).Background(c.Theme().Surface).Border(1, c.Theme().Border)
 }
 
 func numberColor(c *ui.Context, amount *float64) ui.Color {

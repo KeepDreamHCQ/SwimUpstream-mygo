@@ -1,15 +1,18 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	"swimupstream/internal/market"
+	"swimupstream/internal/portfolio"
 )
 
 const (
@@ -39,18 +42,19 @@ type chartChoice struct {
 }
 
 type chartIndicators struct {
-	ma                           [len(averages)]bool
-	average, prevClose, extremes bool
-	volume, volumeMA, macd, boll bool
+	ma                                         [len(averages)]bool
+	average, prevClose, extremes, tradeMarkers bool
+	volume, volumeMA, macd, boll               bool
 }
 
 func defaultChartIndicators() chartIndicators {
 	return chartIndicators{
-		average:   true,
-		prevClose: true,
-		volume:    true,
-		volumeMA:  true,
-		macd:      true,
+		average:      true,
+		prevClose:    true,
+		tradeMarkers: true,
+		volume:       true,
+		volumeMA:     true,
+		macd:         true,
 	}
 }
 
@@ -907,4 +911,103 @@ func (a *app) mainFlowOverlay(d *stockDetail, data chartData) mainFlowStatus {
 		status.overlay = alignMainFlowOverlay(data.points, d.period, d.fund.value, d.fund.at, d.dailyFlow.value)
 	}
 	return status
+}
+
+type tradeMarkerPoint struct {
+	trades  []portfolio.Trade
+	hasBuy  bool
+	hasSell bool
+}
+
+type tradeMarkerOverlay struct {
+	points  []tradeMarkerPoint
+	hasAny  bool
+	hasBuy  bool
+	hasSell bool
+}
+
+func supportsTradeMarkerPeriod(period int) bool {
+	return period == intradayChart || period == dayChart
+}
+
+func alignTradeMarkers(points []chartPoint, period int, trades []portfolio.Trade) tradeMarkerOverlay {
+	if len(points) == 0 || len(trades) == 0 || !supportsTradeMarkerPeriod(period) {
+		return tradeMarkerOverlay{}
+	}
+	ordered := slices.Clone(trades)
+	slices.SortFunc(ordered, func(a, b portfolio.Trade) int {
+		if order := a.At.Compare(b.At); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+
+	overlay := tradeMarkerOverlay{points: make([]tradeMarkerPoint, len(points))}
+	add := func(idx int, tr portfolio.Trade) {
+		pt := &overlay.points[idx]
+		pt.trades = append(pt.trades, tr)
+		if tr.Side == portfolio.Sell {
+			pt.hasSell = true
+			overlay.hasSell = true
+		} else {
+			pt.hasBuy = true
+			overlay.hasBuy = true
+		}
+		overlay.hasAny = true
+	}
+
+	if period == dayChart {
+		byDate := make(map[string]int, len(points))
+		for i, pt := range points {
+			byDate[pt.bar.At.In(market.Beijing).Format(time.DateOnly)] = i
+		}
+		for _, tr := range ordered {
+			if idx, ok := byDate[tr.At.In(market.Beijing).Format(time.DateOnly)]; ok {
+				add(idx, tr)
+			}
+		}
+		return overlay
+	}
+
+	stockDay := points[len(points)-1].bar.At.In(market.Beijing).Format(time.DateOnly)
+	pointMins := make([]time.Time, len(points))
+	byMinute := make(map[string]int, len(points))
+	for i, pt := range points {
+		t := pt.bar.At.In(market.Beijing).Truncate(time.Minute)
+		pointMins[i] = t
+		byMinute[t.Format("15:04")] = i
+	}
+	for _, tr := range ordered {
+		at := tr.At.In(market.Beijing)
+		if at.Format(time.DateOnly) != stockDay {
+			continue
+		}
+		if idx, ok := byMinute[at.Format("15:04")]; ok {
+			add(idx, tr)
+			continue
+		}
+		// Snap pre-open, midday-break, and post-close trades on the same date to the nearest minute point.
+		tradeMin := at.Truncate(time.Minute)
+		i := sort.Search(len(pointMins), func(i int) bool { return !pointMins[i].Before(tradeMin) })
+		var idx int
+		switch {
+		case i == 0:
+			idx = 0
+		case i == len(pointMins):
+			idx = len(pointMins) - 1
+		case tradeMin.Sub(pointMins[i-1]) <= pointMins[i].Sub(tradeMin):
+			idx = i - 1
+		default:
+			idx = i
+		}
+		add(idx, tr)
+	}
+	return overlay
+}
+
+func (a *app) tradeMarkerOverlay(d *stockDetail, data chartData, period int) tradeMarkerOverlay {
+	if !d.indicators.tradeMarkers || !supportsTradeMarkerPeriod(period) || len(data.points) == 0 {
+		return tradeMarkerOverlay{}
+	}
+	return alignTradeMarkers(data.points, period, a.portfolio.stockTrades(d.stock.Instrument()))
 }
