@@ -1,7 +1,7 @@
 {
   "name": "SwimUpstream",
   "identifier": "com.example.swimupstream",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "icon": "resources/swimupstream-icon.png",
   "out": "build",
   "macos": {
